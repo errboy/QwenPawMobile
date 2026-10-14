@@ -18,7 +18,7 @@ export const POLL_INTERVAL_MS: number = 10000;
 export class PollSnapshot {
   chats: ChatSpec[] = [];
   approvals: ApprovalInfo[] = [];
-  /** Consecutive failed ticks; the UI starts showing an offline hint at 2. */
+  /** Consecutive failed ticks; `AppStore.onPoll` decides when that is an outage. */
   failures: number = 0;
   /**
    * The last tick was refused over the token, not over the network. Retrying a

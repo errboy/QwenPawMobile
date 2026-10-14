@@ -92,7 +92,7 @@ export class Copy {
   static readonly home_no_auth_user: string = '(无认证)';
   static readonly home_agent_label: string = '智能体';
   static readonly home_foreground_badge: string = '▶ 主会话';
-  static readonly home_foreground_hint: string = '默认是你上次使用的会话 · 长按其他会话可切换';
+  static readonly home_foreground_hint: string = '默认是你上次使用的会话 · 长按任意会话可置顶、重命名或删除';
   static readonly home_resume: string = '继续 ›';
   static readonly home_running_chip: string = '⏳ 进行中';
   static readonly home_approvals: string = '🔒 %d 项待审批';
@@ -118,11 +118,50 @@ export class Copy {
   static readonly home_group_wechat: string = '微信机器人';
   static readonly home_group_feishu: string = '飞书机器人';
   static readonly home_group_other: string = '其他渠道';
-  static readonly home_group_count: string = '%s %s · %d';
+  static readonly home_group_title: string = '%s %s';
+  /** How many sessions sit in this group. A tail of its own, never part of the
+   *  label: at xs + the largest system font the ellipsis ate the count first. */
+  static readonly home_group_n: string = '· %d';
   static readonly home_group_running: string = '⏳ %d 进行中';
   static readonly home_group_expand: string = '▾ 展开';
   static readonly home_group_collapse: string = '▴ 收起';
   static readonly home_row_running: string = '进行中';
+  /** The pinned mark. A prefix, never a suffix: the row's right end is the stamp. */
+  static readonly home_row_pinned: string = '📌';
+  /**
+   * The archived section. Windows put away on the PC land here too, because the
+   * list reads the server's catalog — the point is that they are out of the way and
+   * one tap from coming back, not that the phone hid them.
+   */
+  static readonly home_group_archived: string = '已归档';
+  static readonly home_archived_icon: string = '📥';
+
+  // ---------- the window menu, opened by a long press ----------
+  static readonly menu_set_main: string = '设为主要会话';
+  static readonly menu_rename: string = '重命名';
+  static readonly menu_pin: string = '置顶';
+  static readonly menu_unpin: string = '取消置顶';
+  static readonly menu_archive: string = '归档';
+  static readonly menu_unarchive: string = '取消归档';
+  /** The one thing a phone cannot do: name a window the desktop gave a UUID. */
+  static readonly menu_copy_id: string = '复制会话 ID';
+  static readonly menu_delete: string = '删除会话';
+  static readonly home_id_copied: string = '已复制会话 ID';
+  static readonly home_id_copy_failed: string = '复制失败';
+  static readonly notice_chat_action_failed: string = '操作失败：%s';
+
+  static readonly rename_title: string = '重命名会话';
+  static readonly rename_placeholder: string = '输入新名称';
+  static readonly rename_save: string = '保存';
+  static readonly delete_title: string = '删除这个会话？';
+  /**
+   * The honest scope: the window goes for every device, and the server keeps no
+   * way to bring it back. Wording that softened either half would be a lie about
+   * a tap that cannot be undone.
+   */
+  static readonly delete_body: string =
+    '「%s」会从手机和电脑同时消失，删除后无法恢复。';
+  static readonly delete_confirm: string = '删除';
   /** Opens the three-way picker; the current mode is shown by its tick. */
   static readonly home_theme: string = '主题 ▾';
   /** Local-only storage line: what this phone holds, never the server's record. */

@@ -3,6 +3,10 @@
  *
  * The foreground chat gets its own card because it is the one the phone is
  * actually sharing with the desktop; everything else is a compact row.
+ *
+ * Neither row owns a gesture beyond the tap: the long-press menu lives on the list
+ * row wrapper in HomePage, where one builder serves the card, the live band, the
+ * channel groups and the archived section alike.
  */
 import { AppColor, AppLine, AppRadius, AppSize, AppSpace, AppType } from '../../theme/Theme';
 import { ChatSpec } from '../../model/Dtos';
@@ -28,6 +32,10 @@ export struct ForegroundCard {
           .backgroundColor(AppColor.accent_action)
           .padding({ left: AppSpace.sm, right: AppSpace.sm, top: AppSpace.xxs, bottom: AppSpace.xxs })
           .borderRadius(AppRadius.control)
+        if (this.chat.pinned) {
+          Text(Copy.home_row_pinned)
+            .fontSize(AppType.caption)
+        }
         if (this.running()) {
           Text(Copy.home_running_chip)
             .fontSize(AppType.caption)
@@ -68,8 +76,6 @@ export struct ForegroundCard {
 export struct SessionRow {
   @Prop chat: ChatSpec;
   onOpen: (chat: ChatSpec) => void = (): void => {};
-  /** Promote this window to the main one without opening it. */
-  onPin: (chat: ChatSpec) => void = (): void => {};
 
   private running(): boolean {
     return this.chat.status === ChatStatus.RUNNING;
@@ -82,6 +88,13 @@ export struct SessionRow {
   build() {
     Column({ space: AppSpace.xxs }) {
       Row({ space: AppSpace.xs }) {
+        // Both marks go ahead of the name, so the row's right end stays free for
+        // the stamp: a tail pushed past the window edge is the failure this page has
+        // already been measured for twice.
+        if (this.chat.pinned) {
+          Text(Copy.home_row_pinned)
+            .fontSize(AppType.caption)
+        }
         if (this.running()) {
           // A plain filled box, not Circle().fill(): that overload landed after
           // this project's compatible SDK version.
@@ -126,8 +139,5 @@ export struct SessionRow {
     .onClick(() => {
       this.onOpen(this.chat);
     })
-    .gesture(LongPressGesture({ duration: 500 }).onAction((): void => {
-      this.onPin(this.chat);
-    }))
   }
 }

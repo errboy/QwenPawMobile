@@ -179,10 +179,10 @@ def copy_arity_problems(root):
     is a note, not a problem, since counting placeholders there would be wrong.
 
     The other direction -- a copy constant carrying a placeholder nothing ever
-    fills -- is deliberately NOT checked. Half the constants with placeholders
-    are templates handed to another layer to fill (`Parts` for message bodies,
-    `home_group_count` behind a nested fill), and the gate cannot tell those from
-    a genuine leftover, so it would report noise on every run.
+    fills -- is deliberately NOT checked. Constants such as `chat_part_file` are
+    handed to another layer to fill (message bodies take them as a template), and
+    the gate cannot tell those from a genuine leftover, so it would report noise
+    on every run.
     """
     base = os.path.join(root, 'entry', 'src', 'main', 'ets')
     copy_path = os.path.join(base, 'l10n', 'Copy.ets')

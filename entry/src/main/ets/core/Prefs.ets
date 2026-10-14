@@ -300,6 +300,16 @@ export class ChatPreferences {
   }
 
   /**
+   * Forget one chat's row entirely. Only a deleted window justifies it: a draft is
+   * the user's own text, so nothing else in this class throws one away on a timer.
+   */
+  static async remove(ctx: common.Context, chatId: string): Promise<void> {
+    const kept = (await ChatPreferences.read(ctx)).filter((p: ChatPreference): boolean =>
+      p.chatId !== chatId);
+    await ChatPreferences.rewrite(ctx, kept);
+  }
+
+  /**
    * Chats on this server whose composer still holds unsent text. It is the number
    * a cleanup has to tell the user about, so drafts are counted rather than the
    * whole preference table, which also carries model and approval choices.

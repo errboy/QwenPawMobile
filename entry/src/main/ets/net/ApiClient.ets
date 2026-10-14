@@ -120,6 +120,11 @@ export class ApiClient {
     return this.request(HttpMethod.PUT, path, bodyJson);
   }
 
+  /** `delete` is a reserved word, so the verb that removes a row is named `del`. */
+  del(path: string): Promise<string> {
+    return this.request(HttpMethod.DELETE, path, undefined);
+  }
+
   async uploadMultipart(path: string, boundary: string, body: ArrayBuffer): Promise<string> {
     const spec = this.spec(HttpMethod.POST, path);
     spec.headers['Content-Type'] = `multipart/form-data; boundary=${boundary}`;

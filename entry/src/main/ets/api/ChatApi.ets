@@ -1,12 +1,13 @@
 /**
- * Chat, history and the streaming run endpoint.
- * Endpoints are the console ones the web UI uses, so a phone run and a PC run
- * share the same ChatSpec and the same 409-while-running semantics.
+ * Chat, history and the streaming run endpoint, plus the window metadata writes
+ * the home page's long-press menu makes. Endpoints are the console ones the web UI
+ * uses, so a phone run and a PC run share the same ChatSpec and the same
+ * 409-while-running semantics.
  */
 import { ApiClient } from '../net/ApiClient';
 import { SseHandler, SseSession } from '../net/SseSession';
 import { Failure } from '../core/Failure';
-import { AgentRequest, ChatHistory, ChatSpec, NewChatRequest, OutgoingMessage, OutgoingMeta, RequestPart, UploadResult } from '../model/Dtos';
+import { AgentRequest, ChatHistory, ChatSpec, ChatUpdate, NewChatRequest, OutgoingMessage, OutgoingMeta, RequestPart, UploadResult } from '../model/Dtos';
 import { ChatPreference } from '../model/ChatPrefs';
 import { ApiPath, ContentType } from '../core/Wire';
 import { Copy } from '../l10n/Copy';
@@ -19,10 +20,66 @@ export class ChatApi {
     this.client = client;
   }
 
-  /** GET /api/chats — the same window list the PC console shows. */
+  /**
+   * GET /api/chats — the same window list the PC console shows.
+   *
+   * Archived windows come back on purpose (the server's default is `archived=omit
+   * =all`): the home page buckets them into its own collapsed section, and one read
+   * keeps the two sections agreeing with each other instead of a second timer.
+   *
+   * PawApp-owned windows are dropped the way the console's own chat surface drops
+   * them — they are addressed by an app rather than typed into, so listing them as
+   * phone windows would offer actions on a window the user did not open.
+   */
   async list(): Promise<ChatSpec[]> {
-    const raw = await this.client.get(ApiPath.CHATS);
+    const raw = await this.client.get(`${ApiPath.CHATS}?include_app_owned=false`);
     return expectList<ChatSpec>(JSON.parse(raw), ApiPath.CHATS);
+  }
+
+  private static chatPath(chatId: string): string {
+    return `${ApiPath.CHATS}/${encodeURIComponent(chatId)}`;
+  }
+
+  /**
+   * PUT /api/chats/{id} — one field per call. See ChatUpdate: the server reads a
+   * field as "change this" only when it is present in the body.
+   */
+  private async patch(chatId: string, body: ChatUpdate): Promise<ChatSpec> {
+    const raw = await this.client.put(ChatApi.chatPath(chatId), JSON.stringify(body));
+    return JSON.parse(raw) as ChatSpec;
+  }
+
+  rename(chatId: string, name: string): Promise<ChatSpec> {
+    const body = new ChatUpdate();
+    body.name = name;
+    return this.patch(chatId, body);
+  }
+
+  setPinned(chatId: string, pinned: boolean): Promise<ChatSpec> {
+    const body = new ChatUpdate();
+    body.pinned = pinned;
+    return this.patch(chatId, body);
+  }
+
+  /** POST /api/chats/{id}/archive — the server answers 409 while a run is live. */
+  async archive(chatId: string): Promise<ChatSpec> {
+    const raw = await this.client.post(`${ChatApi.chatPath(chatId)}/archive`);
+    return JSON.parse(raw) as ChatSpec;
+  }
+
+  /** POST /api/chats/{id}/unarchive — idempotent, and never refused for a run. */
+  async unarchive(chatId: string): Promise<ChatSpec> {
+    const raw = await this.client.post(`${ChatApi.chatPath(chatId)}/unarchive`);
+    return JSON.parse(raw) as ChatSpec;
+  }
+
+  /**
+   * DELETE /api/chats/{id} — removes the window from the server's catalog, so it
+   * goes on the PC too. The transcript itself is kept on the disk by the server;
+   * what disappears is the window that names and addresses it.
+   */
+  async remove(chatId: string): Promise<void> {
+    await this.client.del(ChatApi.chatPath(chatId));
   }
 
   /**
@@ -43,7 +100,7 @@ export class ChatApi {
   }
 
   async history(chatId: string): Promise<ChatHistory> {
-    const raw = await this.client.get(`${ApiPath.CHATS}/${encodeURIComponent(chatId)}`);
+    const raw = await this.client.get(ChatApi.chatPath(chatId));
     const parsed = JSON.parse(raw) as ChatHistory;
     if (parsed === undefined) {
       throw Failure.parse(Copy.notice_history_empty);

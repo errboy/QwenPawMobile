@@ -384,6 +384,40 @@ export class AppStore implements PollTarget {
     }
   }
 
+  /**
+   * Fold one window-metadata write into the row the list is showing, so a pin or a
+   * rename lands on the same tap instead of on the next poll tick.
+   *
+   * The status stays ours. The server's PUT and archive replies carry the stored
+   * spec, whose status is whatever the catalog last wrote — the live run state is
+   * only stamped on the list endpoint — so adopting it wholesale would blank a
+   * running window's dot until the next tick and drop it out of the live band.
+   */
+  applyChat(spec: ChatSpec): void {
+    const at = this.chats.findIndex((c: ChatSpec): boolean => c.id === spec.id);
+    if (at < 0) {
+      return;
+    }
+    spec.status = this.chats[at].status;
+    const next = this.chats.slice();
+    next[at] = spec;
+    this.chats = next;
+    this.emit();
+  }
+
+  /** A window deleted for every device: drop the row and, if it was this one, the pointer. */
+  dropChat(chatId: string): void {
+    const next = this.chats.filter((c: ChatSpec): boolean => c.id !== chatId);
+    if (next.length === this.chats.length) {
+      return;
+    }
+    this.chats = next;
+    if (this.foregroundId() === chatId) {
+      this.foreground = undefined;
+    }
+    this.emit();
+  }
+
   /** Background runs the home badge counts, excluding the foreground window. */
   backgroundRunning(): number {
     const fg = this.foregroundId();
@@ -413,8 +447,10 @@ export class AppStore implements PollTarget {
   onPoll(snapshot: PollSnapshot): void {
     this.chats = snapshot.chats;
     this.approvals = snapshot.approvals;
-    // Two failed ticks in a row is a real outage, not one dropped packet.
-    this.offline = snapshot.failures >= 2;
+    // One failed tick already contains a retry, and a tick is ~6 s of dead
+    // connect attempts, so waiting for a second one only delayed the honest
+    // answer: the bar used to take 46-56 s to appear after the gateway died.
+    this.offline = snapshot.failures >= 1;
     this.sessionExpired = snapshot.unauthorized;
     this.reconcileForeground();
     this.emit();

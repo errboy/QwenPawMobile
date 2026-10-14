@@ -7,18 +7,23 @@
  */
 import { common } from '@kit.AbilityKit';
 import { LengthMetrics } from '@kit.ArkUI';
+import { pasteboard } from '@kit.BasicServicesKit';
 import { AppButton } from '../ui/common/AppButton';
 import { ForegroundCard, SessionRow } from '../ui/home/SessionRow';
-import { ChannelGroup, ChannelGroups } from '../ui/home/ChannelGroups';
-import { AppColor, AppLine, AppMeasure, AppRadius, AppSpace, AppType } from '../theme/Theme';
+import { ChannelGroup, ChannelGroups, WindowSections } from '../ui/home/ChannelGroups';
+import { AppColor, AppLine, AppMeasure, AppRadius, AppSize, AppSpace, AppType } from '../theme/Theme';
 import { ThemeManager, ThemeMode } from '../theme/ThemeManager';
 import { Copy } from '../l10n/Copy';
 import { Bp } from '../core/Breakpoint';
-import { humanBytes } from '../core/Format';
+import { humanBytes, zoneStamp } from '../core/Format';
 import { AgentSummary, ChatRef, ChatSpec } from '../model/Dtos';
+import { ChatStatus } from '../core/Wire';
 import { Failure } from '../core/Failure';
 import { ChatPreferences, Settings } from '../core/Prefs';
 import { StoreHub } from '../state/StoreHub';
+
+/** The collapsed section's key in the same `expanded` list the channel groups use. */
+const ARCHIVED_KEY: string = 'archived';
 
 @Entry
 @Component
@@ -50,6 +55,13 @@ struct HomePage {
   @State mediaBytes: number = 0;
   /** Chats on this server whose composer still holds unsent text. */
   @State draftCount: number = 0;
+  /** The snapshot split into the three sections the list renders. */
+  @State sections: WindowSections = new WindowSections();
+  /** Ids, not objects: a poll replaces the row it holds, and a sheet that kept the
+   *  old object would then confirm against a name the user already changed. */
+  @State renaming: string = '';
+  @State renameText: string = '';
+  @State deleting: string = '';
   /** Created once so detach can identify the same closure. */
   private pull: () => void = (): void => {};
 
@@ -126,6 +138,7 @@ struct HomePage {
     this.pendingCount = app.approvals.length;
     this.bgCount = app.backgroundRunning();
     this.foregroundId = app.foregroundId();
+    this.sections = ChannelGroups.sections(app.chats, app.foregroundId());
     const fg = app.foregroundChat();
     if (fg !== undefined) {
       this.foreground = fg;
@@ -134,16 +147,48 @@ struct HomePage {
   }
 
   private chatsOf(group: ChannelGroup): ChatSpec[] {
-    return ChannelGroups.chatsIn(this.chats, group, this.foregroundId);
+    return group.key === ARCHIVED_KEY ? this.sections.archived : this.sections.of(group);
   }
 
   private groupTitle(group: ChannelGroup): string {
-    return Copy.fillN(Copy.fill2(Copy.home_group_count, group.icon, group.label),
-      this.chatsOf(group).length);
+    return Copy.fill2(Copy.home_group_title, group.icon, group.label);
+  }
+
+  private groupCount(group: ChannelGroup): string {
+    return Copy.fillN(Copy.home_group_n, this.chatsOf(group).length);
   }
 
   private runningIn(group: ChannelGroup): number {
-    return ChannelGroups.runningIn(this.chats, group, this.foregroundId);
+    return this.sections.runningIn(group);
+  }
+
+  /**
+   * The archived section borrows the channel group's header shape — title, count,
+   * running chip, toggle — but it is not a channel: its rows are whatever the PC
+   * (or this phone) put away, whatever channel they came in on.
+   */
+  private archivedGroup(): ChannelGroup {
+    return new ChannelGroup(ARCHIVED_KEY, Copy.home_archived_icon, Copy.home_group_archived);
+  }
+
+  private chatById(id: string): ChatSpec | undefined {
+    for (const c of this.chats) {
+      if (c.id === id) {
+        return c;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * The row's key has to carry everything the row draws. ForEach keeps an item
+   * whose key is unchanged, so a key of just the id leaves a pinned, renamed or
+   * re-stamped window showing the row it had when it first appeared — the menu
+   * write succeeds, the server answers with the new spec, and the screen still
+   * reads `09-30 12:00`.
+   */
+  private rowKey(chat: ChatSpec): string {
+    return `${chat.id}_${chat.status}_${chat.pinned}_${chat.archived}_${chat.updated_at}`;
   }
 
   private isExpanded(key: string): boolean {
@@ -165,8 +210,9 @@ struct HomePage {
     return this.compact && this.foregroundId.length > 0;
   }
 
+  /** The rows collapsing hides: the groups and the archived section, not the band. */
   private hiddenCount(): number {
-    return this.hidingGroups() ? Math.max(0, this.chats.length - 1) : 0;
+    return this.hidingGroups() ? this.sections.collapsed() : 0;
   }
 
   private agentOptions(): SelectOption[] {
@@ -268,8 +314,12 @@ struct HomePage {
   /**
    * Promote a chat to the main one without navigating to it. The foreground card
    * updates immediately because the store emits a view refresh.
+   *
+   * Named for what it does rather than for `pinned`, which is the server's own flag
+   * and a different thing: pinning lifts a row inside its group, this picks which
+   * window the phone treats as the one in hand.
    */
-  private pinMain(chat: ChatSpec): void {
+  private makeMain(chat: ChatSpec): void {
     const ctx = this.ctx();
     if (ctx === undefined) {
       return;
@@ -280,6 +330,133 @@ struct HomePage {
     ref.userId = chat.user_id;
     ref.title = chat.name;
     this.hub().app.openChat(ctx, ref);
+  }
+
+  // ---------- the window menu ----------
+
+  /**
+   * One place where a refused window write turns into a line the user can read.
+   * Success needs nothing: the store folds the server's answer into its list and
+   * emits, so the row redraws on its own.
+   */
+  private rowWork(work: Promise<void>): void {
+    work.catch((err: Object): void => {
+      this.notice = Copy.fill(Copy.notice_chat_action_failed, Failure.from(err).message);
+    });
+  }
+
+  private togglePinned(chat: ChatSpec): void {
+    this.rowWork(this.hub().setPinned(chat.id, !chat.pinned));
+  }
+
+  private archive(chat: ChatSpec): void {
+    this.rowWork(this.hub().archiveChat(chat.id));
+  }
+
+  private unarchive(chat: ChatSpec): void {
+    this.rowWork(this.hub().unarchiveChat(chat.id));
+  }
+
+  /**
+   * The id is what the desktop's logs and the server's files are named by, and a
+   * phone cannot read it off anywhere else — the row shows the name the user gave
+   * the window, not the UUID that addresses it.
+   */
+  private copyId(chat: ChatSpec): void {
+    const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, chat.id);
+    pasteboard.getSystemPasteboard().setData(data)
+      .then((): void => {
+        this.getUIContext().getPromptAction().showToast({ message: Copy.home_id_copied });
+      })
+      .catch((): void => {
+        this.getUIContext().getPromptAction().showToast({ message: Copy.home_id_copy_failed });
+      });
+  }
+
+  private openRename(chat: ChatSpec): void {
+    this.renaming = chat.id;
+    this.renameText = chat.name;
+  }
+
+  private saveRename(): void {
+    const id = this.renaming;
+    const name = this.renameText.trim();
+    this.renaming = '';
+    if (id.length === 0 || name.length === 0) {
+      return;
+    }
+    const chat = this.chatById(id);
+    if (chat === undefined || name === chat.name) {
+      return;
+    }
+    this.rowWork(this.hub().renameChat(id, name));
+  }
+
+  private confirmDelete(): void {
+    const id = this.deleting;
+    const ctx = this.ctx();
+    this.deleting = '';
+    if (id.length === 0 || ctx === undefined) {
+      return;
+    }
+    this.rowWork(this.hub().dropChat(ctx, id));
+  }
+
+  /**
+   * The long-press menu for one window, in the order the PC console offers its own
+   * items. Two kinds of rule shape it:
+   *
+   * - a running window keeps only the harmless actions. The server refuses an
+   *   archive with a 409 while a run is live, and a delete would drop the window a
+   *   reply is still streaming into;
+   * - an archived window keeps only what undoes the archive, besides reading its id
+   *   and removing it. Renaming or pinning a window the user put away would be a
+   *   label on a row that is meant to be out of the way.
+   */
+  @Builder
+  rowMenu(chat: ChatSpec, isMain: boolean) {
+    Menu() {
+      if (!chat.archived) {
+        if (!isMain) {
+          MenuItem({ content: Copy.menu_set_main })
+            .onClick((): void => {
+              this.makeMain(chat);
+            })
+        }
+        MenuItem({ content: Copy.menu_rename })
+          .onClick((): void => {
+            this.openRename(chat);
+          })
+        MenuItem({
+          content: chat.pinned ? Copy.menu_unpin : Copy.menu_pin
+        })
+          .onClick((): void => {
+            this.togglePinned(chat);
+          })
+        if (chat.status !== ChatStatus.RUNNING) {
+          MenuItem({ content: Copy.menu_archive })
+            .onClick((): void => {
+              this.archive(chat);
+            })
+        }
+      } else {
+        MenuItem({ content: Copy.menu_unarchive })
+          .onClick((): void => {
+            this.unarchive(chat);
+          })
+      }
+      MenuItem({ content: Copy.menu_copy_id })
+        .onClick((): void => {
+          this.copyId(chat);
+        })
+      if (chat.status !== ChatStatus.RUNNING) {
+        MenuItem({ content: Copy.menu_delete })
+          .contentFontColor(AppColor.error_text)
+          .onClick((): void => {
+            this.deleting = chat.id;
+          })
+      }
+    }
   }
 
   /**
@@ -500,6 +677,8 @@ struct HomePage {
       // at worst the label ellipsizes. This is what xs + "特大" needed: the tail
       // used to ride off-screen (measured 400px label + 226px chip + toggle
       // against 624px of content), which hid the very control that expands it.
+      // The count is its own Text rather than the tail of the title string, so
+      // the ellipsis eats the label and not `· 5`.
       Text(this.groupTitle(group))
         .fontSize(AppType.body)
         .fontWeight(FontWeight.Bold)
@@ -507,6 +686,10 @@ struct HomePage {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
+      Text(this.groupCount(group))
+        .fontSize(AppType.body)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(AppColor.text_secondary)
       // The page-level banner above the list already counts every running session,
       // and each expanded row says `进行中` on itself, so at xs this chip is the
       // one fact the narrowest bucket can give up to keep the label readable.
@@ -565,106 +748,313 @@ struct HomePage {
     .borderRadius(AppRadius.row)
   }
 
-  build() {
-    Column({ space: AppSpace.sm }) {
-      this.header()
+  /**
+   * The live band: every window working on a reply the phone is not reading, from
+   * every channel at once.
+   *
+   * It sits above the groups because that is where a running answer belongs on a
+   * phone: the same window can be buried under a collapsed 微信机器人 header, and
+   * the one fact worth a scroll is which of them is still thinking. It is not a
+   * group, so it has no toggle and no running chip of its own — the rows it lists
+   * already say 进行中, and the header banner already counts them.
+   */
+  @Builder
+  bandHeader() {
+    Row({ space: AppSpace.xs }) {
+      Text(Copy.home_running_chip)
+        .fontSize(AppType.body)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(AppColor.text_secondary)
+        .maxLines(1)
+        .textOverflow({ overflow: TextOverflow.Ellipsis })
+        .layoutWeight(1)
+      Text(Copy.fillN(Copy.home_group_n, this.sections.band.length))
+        .fontSize(AppType.body)
+        .fontWeight(FontWeight.Bold)
+        .fontColor(AppColor.text_secondary)
+    }
+    .width('100%')
+    .padding(AppSpace.sm)
+    .backgroundColor(AppColor.surface_subtle)
+    .border({ width: AppLine.thin, color: AppColor.border_subtle })
+    .borderRadius(AppRadius.row)
+  }
 
-      if (this.chats.length === 0) {
-        Text(Copy.home_empty)
+  /**
+   * A window's name is the only handle on it, so a rename that came from a row
+   * showing '新会话' has to say which row it is about. The stamp does that: the list
+   * sorts by the same value, so the newest row is the one the sheet names.
+   */
+  @Builder
+  renameSheet(name: string, stamp: string) {
+    Column() {
+      Column({ space: AppSpace.sm }) {
+        Text(Copy.rename_title)
+          .fontSize(AppType.title)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(AppColor.text)
+        Text(Copy.fill2(Copy.home_group_title, name, stamp))
+          .fontSize(AppType.caption)
+          .fontColor(AppColor.text_tertiary)
+          .maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis })
+          .width('100%')
+        TextInput({ text: this.renameText, placeholder: Copy.rename_placeholder })
+          .fontSize(AppType.body)
+          .fontColor(AppColor.text)
+          .backgroundColor(AppColor.surface)
+          .border({ width: AppLine.thin, color: AppColor.border })
+          .borderRadius(AppRadius.control)
+          .height(AppSize.input_min)
+          .width('100%')
+          .onChange((v: string): void => {
+            this.renameText = v;
+          })
+        Row({ space: AppSpace.sm }) {
+          Blank()
+          Text(Copy.cancel)
+            .fontSize(AppType.body)
+            .fontColor(AppColor.text_secondary)
+            .padding(AppSpace.sm)
+            .onClick((): void => {
+              this.renaming = '';
+            })
+          Text(Copy.rename_save)
+            .fontSize(AppType.body)
+            .fontColor(AppColor.accent_text)
+            .padding(AppSpace.sm)
+            .onClick((): void => {
+              this.saveRename();
+            })
+        }
+        .width('100%')
+      }
+      .alignItems(HorizontalAlign.Start)
+      .padding(AppSpace.lg)
+      .backgroundColor(AppColor.surface_raised)
+      .borderRadius(AppRadius.card)
+      .width(AppMeasure.panel(this.wBp))
+    }
+    .justifyContent(FlexAlign.Center)
+    .width('100%')
+    .height('100%')
+    .backgroundColor(AppColor.scrim)
+  }
+
+  /**
+   * Deleting a window reaches every device sharing the account, so it is the one
+   * menu item with a sheet behind it — and the sheet names the window rather than
+   * saying 'this one', because a mis-tap on the wrong row would otherwise be
+   * confirmed against a sentence that never told the user which row it was.
+   */
+  @Builder
+  deleteSheet(name: string, stamp: string) {
+    Column() {
+      Column({ space: AppSpace.sm }) {
+        Text(Copy.delete_title)
+          .fontSize(AppType.title)
+          .fontWeight(FontWeight.Bold)
+          .fontColor(AppColor.text)
+        Text(Copy.fill(Copy.delete_body, name))
           .fontSize(AppType.body)
           .fontColor(AppColor.text_secondary)
-          .width(AppMeasure.panel(this.wBp))
-      } else {
-        // List.space takes number|string only, so the gap comes from item margins.
-        List() {
-          if (this.foregroundId.length > 0) {
-            ListItem() {
-              ForegroundCard({
-                chat: this.foreground,
-                onOpen: (chat: ChatSpec): void => {
-                  this.openChat(chat);
-                }
-              })
+        Row({ space: AppSpace.sm }) {
+          Blank()
+          Text(Copy.cancel)
+            .fontSize(AppType.body)
+            .fontColor(AppColor.text_secondary)
+            .padding(AppSpace.sm)
+            .onClick((): void => {
+              this.deleting = '';
+            })
+          Text(Copy.delete_confirm)
+            .fontSize(AppType.body)
+            .fontColor(AppColor.error_text)
+            .padding(AppSpace.sm)
+            .onClick((): void => {
+              this.confirmDelete();
+            })
+        }
+        .width('100%')
+      }
+      .alignItems(HorizontalAlign.Start)
+      .padding(AppSpace.lg)
+      .backgroundColor(AppColor.surface_raised)
+      .borderRadius(AppRadius.card)
+      .width(AppMeasure.panel(this.wBp))
+    }
+    .justifyContent(FlexAlign.Center)
+    .width('100%')
+    .height('100%')
+    .backgroundColor(AppColor.scrim)
+  }
+
+  /** The sheet copy reads the row by id: a poll may have renamed it in the meantime. */
+  private sheetName(id: string): string {
+    const chat = this.chatById(id);
+    return chat === undefined ? '' : chat.name;
+  }
+
+  private sheetStamp(id: string): string {
+    const chat = this.chatById(id);
+    return chat === undefined ? '' : zoneStamp(chat.updated_at);
+  }
+
+  build() {
+    Stack() {
+      Column({ space: AppSpace.sm }) {
+        this.header()
+
+        if (this.chats.length === 0) {
+          Text(Copy.home_empty)
+            .fontSize(AppType.body)
+            .fontColor(AppColor.text_secondary)
+            .width(AppMeasure.panel(this.wBp))
+        } else {
+          // List.space takes number|string only, so the gap comes from item margins.
+          List() {
+            if (this.foregroundId.length > 0) {
+              ListItem() {
+                ForegroundCard({
+                  chat: this.foreground,
+                  onOpen: (chat: ChatSpec): void => {
+                    this.openChat(chat);
+                  }
+                })
+              }
+              .margin({ bottom: AppSpace.sm })
+              .bindContextMenu(this.rowMenu(this.foreground, true), ResponseType.LongPress)
+              ListItem() {
+                this.viewBar()
+              }
+              .margin({ bottom: AppSpace.xs })
             }
-            .margin({ bottom: AppSpace.sm })
-            ListItem() {
-              this.viewBar()
-            }
-            .margin({ bottom: AppSpace.xs })
-          }
-          if (!this.hidingGroups()) {
-            ForEach(ChannelGroups.all(), (group: ChannelGroup) => {
-              if (this.chatsOf(group).length > 0) {
+            // The live band comes before the groups: a running window can sit under
+            // a channel header the user folded away, and on a phone the scroll spent
+            // finding it is the cost of not having it here.
+            if (this.sections.band.length > 0) {
+              ListItem() {
+                this.bandHeader()
+              }
+              .margin({ bottom: AppSpace.xs })
+              ForEach(this.sections.band, (chat: ChatSpec) => {
                 ListItem() {
-                  this.groupHeader(group)
+                  SessionRow({
+                    chat: chat,
+                    onOpen: (target: ChatSpec): void => {
+                      this.openChat(target);
+                    }
+                  })
                 }
                 .margin({ bottom: AppSpace.xs })
-                if (this.isExpanded(group.key)) {
-                  ForEach(this.chatsOf(group), (chat: ChatSpec) => {
+                .bindContextMenu(this.rowMenu(chat, false), ResponseType.LongPress)
+              }, (chat: ChatSpec): string => this.rowKey(chat))
+            }
+            if (!this.hidingGroups()) {
+              ForEach(ChannelGroups.all(), (group: ChannelGroup) => {
+                if (this.chatsOf(group).length > 0) {
+                  ListItem() {
+                    this.groupHeader(group)
+                  }
+                  .margin({ bottom: AppSpace.xs })
+                  if (this.isExpanded(group.key)) {
+                    ForEach(this.chatsOf(group), (chat: ChatSpec) => {
+                      ListItem() {
+                        SessionRow({
+                          chat: chat,
+                          onOpen: (target: ChatSpec): void => {
+                            this.openChat(target);
+                          }
+                        })
+                      }
+                      .margin({ bottom: AppSpace.xs })
+                      .bindContextMenu(this.rowMenu(chat, false), ResponseType.LongPress)
+                    }, (chat: ChatSpec): string => this.rowKey(chat))
+                  }
+                }
+              }, (group: ChannelGroup): string => group.key)
+
+              if (this.sections.archived.length > 0) {
+                ListItem() {
+                  this.groupHeader(this.archivedGroup())
+                }
+                .margin({ bottom: AppSpace.xs })
+                if (this.isExpanded(ARCHIVED_KEY)) {
+                  ForEach(this.sections.archived, (chat: ChatSpec) => {
                     ListItem() {
                       SessionRow({
                         chat: chat,
                         onOpen: (target: ChatSpec): void => {
                           this.openChat(target);
-                        },
-                        onPin: (target: ChatSpec): void => {
-                          this.pinMain(target);
                         }
                       })
                     }
                     .margin({ bottom: AppSpace.xs })
-                  }, (chat: ChatSpec): string => `${chat.id}_${chat.status}`)
+                    .bindContextMenu(this.rowMenu(chat, false), ResponseType.LongPress)
+                  }, (chat: ChatSpec): string => this.rowKey(chat))
                 }
               }
-            }, (group: ChannelGroup): string => group.key)
+            }
           }
+          .width(AppMeasure.panel(this.wBp))
+          .layoutWeight(1)
+          .scrollBar(BarState.Off)
+        }
+
+        this.storageBar()
+
+        if (this.notice.length > 0) {
+          Text(this.notice)
+            .fontSize(AppType.caption)
+            .fontColor(AppColor.error_text)
+            .width(AppMeasure.panel(this.wBp))
+        }
+
+        Row({ space: AppSpace.sm }) {
+          Column() {
+            AppButton({
+              label: Copy.home_new_chat,
+              grow: true,
+              disabled: this.creating,
+              onTap: (): void => {
+                this.createChat();
+              }
+            })
+          }
+          .layoutWeight(1)
+          Column() {
+            AppButton({
+              label: Copy.home_refresh,
+              quiet: true,
+              grow: true,
+              onTap: (): void => {
+                this.hub().app.refreshAgents();
+                this.hub().poller.poke();
+              }
+            })
+          }
+          .layoutWeight(1)
         }
         .width(AppMeasure.panel(this.wBp))
-        .layoutWeight(1)
-        .scrollBar(BarState.Off)
+        .alignItems(VerticalAlign.Center)
       }
+      .alignItems(HorizontalAlign.Center)
+      .padding({ left: AppSpace.lg, right: AppSpace.lg, bottom: AppSpace.lg })
+      .width('100%')
+      .height('100%')
+      .backgroundColor(AppColor.bg)
 
-      this.storageBar()
-
-      if (this.notice.length > 0) {
-        Text(this.notice)
-          .fontSize(AppType.caption)
-          .fontColor(AppColor.error_text)
-          .width(AppMeasure.panel(this.wBp))
+      // The two sheets are layers over the page, and only the one whose row started
+      // it exists: a menu tap sets an id, and setting it back to '' tears the sheet
+      // down. Read by id, so a poll that renames the row renames what the sheet says.
+      if (this.renaming.length > 0) {
+        this.renameSheet(this.sheetName(this.renaming), this.sheetStamp(this.renaming))
       }
-
-      Row({ space: AppSpace.sm }) {
-        Column() {
-          AppButton({
-            label: Copy.home_new_chat,
-            grow: true,
-            disabled: this.creating,
-            onTap: (): void => {
-              this.createChat();
-            }
-          })
-        }
-        .layoutWeight(1)
-        Column() {
-          AppButton({
-            label: Copy.home_refresh,
-            quiet: true,
-            grow: true,
-            onTap: (): void => {
-              this.hub().app.refreshAgents();
-              this.hub().poller.poke();
-            }
-          })
-        }
-        .layoutWeight(1)
+      if (this.deleting.length > 0) {
+        this.deleteSheet(this.sheetName(this.deleting), this.sheetStamp(this.deleting))
       }
-      .width(AppMeasure.panel(this.wBp))
-      .alignItems(VerticalAlign.Center)
     }
-    .alignItems(HorizontalAlign.Center)
-    .padding({ left: AppSpace.lg, right: AppSpace.lg, bottom: AppSpace.lg })
     .width('100%')
     .height('100%')
-    .backgroundColor(AppColor.bg)
   }
 }

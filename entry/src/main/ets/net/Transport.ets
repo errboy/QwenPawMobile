@@ -11,7 +11,13 @@ export class RequestSpec {
   bodyBytes?: ArrayBuffer;
   /** Set when the response body must stay binary (media preview). */
   expectBinary: boolean = false;
-  connectTimeout: number = 10000;
+  /**
+   * Connect is a LAN handshake, so 3 s is already generous; what it buys is the
+   * offline reading: with nobody listening the SYN is dropped rather than refused,
+   * so this number * is how long one failed poll costs (x2, GET retries once).
+   * At 10 s the orange "cannot reach the server" bar took 46-56 s to appear.
+   */
+  connectTimeout: number = 3000;
   readTimeout: number = 30000;
 }
 

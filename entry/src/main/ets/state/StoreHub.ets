@@ -14,7 +14,7 @@ import { ChatApi } from '../api/ChatApi';
 import { ComposerApi } from '../api/ComposerApi';
 import { UploadApi } from '../api/UploadApi';
 import { ApiClient } from '../net/ApiClient';
-import { ChatPreferences } from '../core/Prefs';
+import { ChatPreferences, Settings } from '../core/Prefs';
 import { CleanupFile, CleanupPicks, CleanupTally } from '../model/Cleanup';
 import { HttpTransport } from '../net/HttpTransport';
 import { Transport } from '../net/Transport';
@@ -121,6 +121,55 @@ export class StoreHub {
     }
   }
 
+  // ---------- window menu actions ----------
+
+  /**
+   * The home page's long-press menu, one method per action. Every one of these
+   * writes the server's own catalog, so the window changes on the PC at the same
+   * moment it changes here — they are not phone-local labels — and the next poll
+   * tick from a PC that did the same thing arrives as the same list.
+   *
+   * The rows are updated from the reply rather than from a forced refresh, because
+   * the poller's one poke can be swallowed by a tick already in flight.
+   */
+  async renameChat(chatId: string, name: string): Promise<void> {
+    this.app.applyChat(await this.chatApi.rename(chatId, name));
+  }
+
+  async setPinned(chatId: string, pinned: boolean): Promise<void> {
+    this.app.applyChat(await this.chatApi.setPinned(chatId, pinned));
+  }
+
+  /** The server answers 409 while a run is live, so the page only offers this on an idle window. */
+  async archiveChat(chatId: string): Promise<void> {
+    this.app.applyChat(await this.chatApi.archive(chatId));
+  }
+
+  async unarchiveChat(chatId: string): Promise<void> {
+    this.app.applyChat(await this.chatApi.unarchive(chatId));
+  }
+
+  /**
+   * Delete a window. This is the one menu action that reaches every device sharing
+   * the account: the row leaves the server's catalog, so the PC console loses it
+   * too. The transcript itself is the server's to keep — the window is what names
+   * and addresses it.
+   *
+   * Phone-local leftovers go with it: the open store (a run in flight included), the
+   * saved draft and composer choices for that chat, and the pointer if this was the
+   * main window. Cached video and audio are not touched, because the cleanup page
+   * is where the user chooses what the device gives back.
+   */
+  async dropChat(ctx: common.Context, chatId: string): Promise<void> {
+    await this.chatApi.remove(chatId);
+    this.forgetChat(chatId);
+    await ChatPreferences.remove(ctx, chatId);
+    if (this.app.foregroundId() === chatId) {
+      await Settings.clearLastChat(ctx);
+    }
+    this.app.dropChat(chatId);
+  }
+
   /**
    * Read the device for the cleanup page: every local copy with its size and last
    * write, sorted into the buckets the page rows are, plus the one preference store
@@ -180,8 +229,9 @@ export class StoreHub {
   /**
    * Local cleanup, chosen on the cleanup page — one file at a time or a whole
    * category, which is the same delete with more of its rows ticked. Nothing here
-   * touches the server's transcript: deleting a window is the PC's decision, and a
-   * phone tap must not erase it for every device that shares the account.
+   * reaches the server: the page gives back what this phone cached, and it can give
+   * it back again by re-downloading it. Removing a window from the account is the
+   * home page's menu, and that one says out loud that it goes for every device.
    *
    * Returns what actually went, which can be less than what was asked for: the
    * system reclaims the cache on its own, and a clip a player still holds open

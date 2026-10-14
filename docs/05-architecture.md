@@ -89,6 +89,7 @@ Composer 发送
 | 沙箱缓存（`cacheDir/media` 与 `cacheDir` 根上的 `voice-*.m4a`） | 播放过的字节与录的音 | 本机副本，清理页删的就是它；系统也可以回收 |
 | 沙箱文件（`filesDir/longtext/longtext-<毫秒时间戳>.txt`，`media/LongTextStore.ets`） | 自己打的、超模型窗口被折出去的那条消息的**全文** | 用户打的字不可重取，所以**不进 `cacheDir`**（系统回收会把唯一一份拿走）；只有清理页那一桶按名字删得掉它 |
 | 不存 | 桌面端全局配置 | 手机只读那些端点 |
+| 不存（在服务端） | 会话的名字、置顶、归档 | 主页长按那四个写动作直接打到桌面端本来就有的接口上，手机上**不留平行副本**（`state/AppStore.ets applyChat` 只是把服务端回包就地折进列表）。所以换一台手机登录还是原样，桌面端升级也不需要这边跟着改 |
 
 `key: auth_password` 是**明文**存在应用私有 Preferences 里的（`core/Prefs.ets:27,215`）。
 这是一个已知取舍，理由与风险写在 [../SECURITY.md](../SECURITY.md)。
@@ -156,9 +157,9 @@ Composer 发送
 主页那一行「清理」不直接删东西，它打开 `pages/CleanupPage.ets`
 （`pages/HomePage.ets:114`）。原因是这几类本机数据的**撤销代价差得很远**：缓存的片段
 重播一次就回来了，录的音发出去就不再手里有，会话偏好要重新一个个挑。所以先分七类
-列出来（`StoreHub.tally`，`state/StoreHub.ets:141`），空的那类不放复选框、只写明「没有可清的」，
+列出来（`StoreHub.tally`，`state/StoreHub.ets:190`），空的那类不放复选框、只写明「没有可清的」，
 勾选后还要过一层二次确认，确认文案里点名只列选中的类别（只选了类别里的几条时写
-「只删其中 N 个」），再落到 `StoreHub.runCleanup`（`state/StoreHub.ets:190`）。
+「只删其中 N 个」），再落到 `StoreHub.runCleanup`（`state/StoreHub.ets:240`）。
 
 前五桶是**读一遍沙箱**得出的（`MediaCache.files()`，`media/MediaCache.ets:173`），按容器
 后缀而不是 MIME 分桶：`cacheDir/media` 里的 `.mp4/.mov/…` 算看过的视频，`.m4a/.mp3/…`
@@ -175,7 +176,7 @@ Composer 发送
 类别之内还能**逐条**收：类别行右侧的「▾ 逐条」把这一类的每一份副本摊开成一行。行上先是
 **名字**，下面一行才是 `大小 · 最近写入时间`。名字有两种来源：副本落盘用的是
 `digest(serverUrl|ref)` 加后缀，服务器那边的文件名不在盘上，这份映射当下只活在内存里 ——
-`StoreHub.cachedLabels`（`state/StoreHub.ets:160`）把每个开着 store 手里仍有引用的 ref
+`StoreHub.cachedLabels`（`state/StoreHub.ets:209`）把每个开着 store 手里仍有引用的 ref
 哈希回去、和设备列出的清单对上，对得上的显示**原名**；没有任何引用剩下的副本（包括**这次
 启动以来还没打开过的会话**留下的）拿不到原名，就显示它在设备上**本来就有的那个名字**
 （`CleanupPage.shownName`，`pages/CleanupPage.ets:334`）：缓存副本是 `<哈希>.<后缀>`，
@@ -202,7 +203,7 @@ Composer 发送
 所以「全部」只是把同一组名字一次填满的快捷方式，不是第二种删除语义。旧的
 `MediaCache.clearKind()` 因此整条删掉了，留着它就有两条会在后缀上各自演化的路。
 删完的回执报的是**真的删掉了几个**（`StoreHub.runCleanup` 返回两个存储的 `dropFiles`
-实数之和，`state/StoreHub.ets:202`）：
+实数之和，`state/StoreHub.ets:252`）：
 系统在中间回收过的文件不算数，回执就不会虚报。
 
 四类数据**故意不在这一页**，各自的方向不同：
@@ -228,7 +229,7 @@ Composer 发送
 
 `Image`、`Video`、`AVPlayer` 都不能带请求头，而这个 App 从不把 bearer token 写进
 URL —— v1 写在 URL 上，等于把凭据塞进每一条请求行、代理日志和聊天截图。所以
-预览字节统一走 `ApiClient.fetchBytes()`（`net/ApiClient.ets:132`），口令在
+预览字节统一走 `ApiClient.fetchBytes()`（`net/ApiClient.ets:138`），口令在
 Authorization 头里，按三种去向分流：
 
 | 内容 | 去向 | 代码 |

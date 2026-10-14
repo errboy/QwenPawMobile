@@ -18,6 +18,9 @@
    但这一条有个用户自己可拧的开关，见 §3.7。
 2. **手机不写桌面端全局配置**。`/workspace/running-config`、`/settings/upload-limit`
    等一律只读（`core/Wire.ets:124-126` 记录了原因）。
+   反过来要说清一件**会**写回去的事：主页长按菜单里的 `重命名` / `置顶` / `归档` / `删除会话`
+   改的是桌面端那份会话目录，`删除` 两端同时消失且服务端不提供找回——所以这四个按钮
+   只能由用户本人点（[docs/04](docs/04-desktop-cooperation.md) §3 记了完整边界）。
 3. **网络权限最小**。只有 `INTERNET`、`GET_NETWORK_INFO`、`MICROPHONE`
    （`entry/src/main/module.json5:14-31`）。没有位置、通讯录、文件全量访问。
 4. **凭据字段在解析之前就丢掉**。桌面端 `/mcp` 的响应里 `env`、`headers`、`args` 这一类

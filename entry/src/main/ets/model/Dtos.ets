@@ -78,6 +78,16 @@ export class NewChatRequest {
   name: string = '';
 }
 
+/**
+ * Body of PUT /chats/{id}. The server declares `extra="forbid"` and treats a field
+ * as "change this" by its *presence*, so the unset ones must stay absent rather
+ * than go as null: an explicit null group_id is a 400, not a clear.
+ */
+export class ChatUpdate {
+  name?: string;
+  pinned?: boolean;
+}
+
 export class ChatMessageModel {
   id: string = '';
   type: string = 'message';

@@ -10,11 +10,14 @@
 | GET | `/auth/status` | 是否开了鉴权、有没有用户。**登录的前置**，也是局域网扫描的探针 | `AuthApi.ets:17`、`LanScan.ets` |
 | POST | `/auth/login` | 换 bearer 令牌 | `AuthApi.ets:27` |
 | GET | `/agents` | 智能体列表 | `AgentApi.ets:17` |
-| GET | `/chats` | 会话列表（全 App 每 10s 一次，见 §4） | `ChatApi.ets:22` |
-| POST | `/chats` | 新建会话，**id 由服务端发** | `ChatApi.ets:36` |
-| GET | `/chats/{id}` | 拉历史 | `ChatApi.ets:45` |
-| POST | `/console/chat` | 发消息，SSE 流式返回 | `ChatApi.ets:62` |
-| POST | `/console/chat/stop?chat_id=` | 停止在跑的轮次 | `ChatApi.ets:58` |
+| GET | `/chats` | 会话列表（全 App 每 10s 一次，见 §4）。带 `include_app_owned=false`，**归档的那份也在这里**（服务端默认不滤），手机按 `archived` 自己分桶 | `ChatApi.ets:34` |
+| POST | `/chats` | 新建会话，**id 由服务端发** | `ChatApi.ets:90` |
+| PUT | `/chats/{id}` | 改标题 / 置顶（一次一个字段，见 §1.1） | `ChatApi.ets:52,58` |
+| POST | `/chats/{id}/archive`、`/unarchive` | 归档与取消归档；**跑着的时候归档是 409** | `ChatApi.ets:65,71` |
+| DELETE | `/chats/{id}` | 删除这条会话（手机与电脑同时没了，服务端不提供找回） | `ChatApi.ets:81` |
+| GET | `/chats/{id}` | 拉历史 | `ChatApi.ets:102` |
+| POST | `/console/chat` | 发消息，SSE 流式返回 | `ChatApi.ets:119` |
+| POST | `/console/chat/stop?chat_id=` | 停止在跑的轮次 | `ChatApi.ets:115` |
 | POST | `/console/upload` | multipart 附件 | `UploadApi.ets:248` |
 | GET | `/approval/list` | 待审批项 | `ApprovalApi.ets:23` |
 | POST | `/approval/approve` / `/approval/deny` | 人点按钮才发 | `ApprovalApi.ets:35,43` |
@@ -29,6 +32,19 @@
 **只读那几行是刻意的**：`PUT /workspace/running-config` 是整文档替换，
 手机上误点一次就把桌面端配置改了；`POST /mcp/toggle/{key}` 与 `PUT /mcp/tools/{key}`
 同理，是桌面端的全局配置。常量表 `core/Wire.ets:124-126` 记了这件事。
+
+### 1.1 会话写端点的三条脾气
+
+- `PUT /chats/{id}` 声明了 `extra="forbid"`：多一个键就是 422。它又按**字段在不在**来判断
+  "要不要改这一项"，所以 `ChatUpdate` 里没设的那个字段必须**整个缺席**，不能写成 `null`
+  ——显式的 `null group_id` 是 400，不是清空。手机因此一次只发一个字段，且**不声明 `group_id`**
+  （`model/Dtos.ets:86`）：把会话移进分组是电脑端的事。
+- 只有改了 `name` 才会 bump `updated_at`；置顶改动也 bump。而 `archive` 只写 `archived_at`、
+  **不 bump `updated_at`**，所以归档/取消归档之后列表的顺序不该动——手机的排序跟着
+  `updated_at` 走，这一条是它自己撞出来的。**2026-10-14 在真机 + 真实端上量到了同一件事**：
+  归档再取消归档之后 `archived_at` 换了值、`updated_at` 仍停在取消置顶那一次的读数。
+- 跑着的会话 `archive` 返回 409。手机的做法不是去接这个 409，而是**根本不给这一项**：
+  进行中的行长按菜单里没有 `归档` 和 `删除`。
 
 ## 2. 鉴权
 
@@ -48,7 +64,7 @@ POST /api/auth/login → { "token": "<bearer>" }
 
 ## 3. 发送请求体
 
-`POST /api/console/chat` 的 `AgentRequest`（`model/Dtos.ets:194-204`，服务端 `extra="allow"`）：
+`POST /api/console/chat` 的 `AgentRequest`（`model/Dtos.ets:213-223`，服务端 `extra="allow"`）：
 
 | 字段 | 含义 |
 | --- | --- |
@@ -123,7 +139,7 @@ workspace manifest + 渠道算出来的（`runtime/builder.py` 调
 每 tick 取一次 `/api/chats` + `/api/approval/list`，把快照分发给注册过的 store。
 任何 `ChatStore` 自己发 `/api/chats` 都是 bug。
 
-快照带两支故障信号，分开是因为**处置不同**：`failures`（连续失败次数，≥2 才上屏）说的是连不上，
+快照带两支故障信号，分开是因为**处置不同**：`failures`（连续失败次数，≥1 就上屏）说的是连不上，
 下拉或等下一 tick 会自己好；`unauthorized` 说的是这一 tick 被 401 拒了，重试永远不好，所以主页给
 它单独一条红色横幅、点一下落回登录页。被接受的那一 tick 两个字段一起归零，横幅不需要谁去清。
 
