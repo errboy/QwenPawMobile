@@ -5,10 +5,13 @@
  * 44vp touch target and the shared press feedback, so no page has to restate them.
  */
 import { AppColor, AppLine, AppMotion, AppRadius, AppSize, AppSpace, AppType } from '../../theme/Theme';
+import { Copy } from '../../l10n/Copy';
 
 @Component
 export struct AppButton {
   @Prop label: string = '';
+  /** Optional action label when the visible text alone does not name its target. */
+  @Prop a11yLabel: string = '';
   @Prop quiet: boolean = false;
   @Prop disabled: boolean = false;
   @Prop grow: boolean = false;
@@ -40,6 +43,7 @@ export struct AppButton {
     Button(this.label)
       .type(ButtonType.Normal)
       .fontSize(AppType.body)
+      .accessibilityText(this.a11yLabel.length > 0 ? this.a11yLabel : this.label)
       .fontColor(this.ink())
       .backgroundColor(this.fill())
       .border({ width: this.quiet ? AppLine.thin : 0, color: AppColor.border })
@@ -66,5 +70,8 @@ export struct AppButton {
           this.onTap();
         }
       })
+      // This is a custom disabled state, not Button.enabled(false), so the native
+      // disabled announcement cannot cover it.
+      .accessibilityDescription(this.disabled ? Copy.a11y_disabled : '')
   }
 }

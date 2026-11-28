@@ -20,6 +20,7 @@ export struct AssetPanel {
   @Prop bp: string;
   /** One line under the list: what is happening now, or what the last action did. */
   @Prop status: string;
+  @Prop busy: boolean = false;
   onClose: () => void = (): void => {};
   onOpen: (row: AssetRow) => void = (): void => {};
   onLocate: (row: AssetRow) => void = (): void => {};
@@ -51,8 +52,9 @@ export struct AssetPanel {
   }
 
   private pending(): AssetRow | undefined {
+    const selected = this.confirmKey;
     for (const row of this.rows) {
-      if (row.key === this.confirmKey) {
+      if (row.key === selected) {
         return row;
       }
     }
@@ -65,7 +67,7 @@ export struct AssetPanel {
   }
 
   @Builder
-  action(label: string, tint: Resource, on: () => void) {
+  action(label: string, tint: Resource, on: () => void, description: string = '') {
     Text(label)
       .fontSize(AppType.caption)
       .fontColor(tint)
@@ -73,7 +75,12 @@ export struct AssetPanel {
       .borderRadius(AppRadius.pill)
       .padding({ left: AppSpace.sm, right: AppSpace.sm, top: AppSpace.xxs, bottom: AppSpace.xxs })
       .margin({ right: AppSpace.xxs, bottom: AppSpace.xxs })
-      .onClick(on)
+      .accessibilityDescription(this.busy ? Copy.a11y_disabled : description)
+      .onClick(() => {
+        if (!this.busy) {
+          on();
+        }
+      })
   }
 
   @Builder
@@ -110,23 +117,25 @@ export struct AssetPanel {
       .onClick((): void => {
         this.onOpen(row);
       })
+      .accessibilityGroup(true)
+      .accessibilityText(Copy.fill(Copy.a11y_open_asset, row.name))
 
       // Wrapping, not one Row: at a large system font the four chips do not fit the
       // narrowest bucket, and a chip measured past the window edge is untappable.
       Flex({ wrap: FlexWrap.Wrap, alignItems: ItemAlign.Center }) {
         this.action(Copy.assets_locate, AppColor.accent_text, (): void => {
           this.onLocate(row);
-        })
+        }, Copy.fill(Copy.a11y_asset_target, row.name))
         this.action(Copy.assets_save, AppColor.accent_text, (): void => {
           this.onSave(row);
-        })
+        }, Copy.fill(Copy.a11y_asset_target, row.name))
         this.action(Copy.assets_forward, AppColor.accent_text, (): void => {
           this.onForward(row);
-        })
+        }, Copy.fill(Copy.a11y_asset_target, row.name))
         if (row.cached) {
           this.action(Copy.assets_drop, AppColor.error_text, (): void => {
             this.confirmKey = row.key;
-          })
+          }, Copy.fill(Copy.a11y_asset_target, row.name))
         }
       }
       .width('100%')
@@ -147,6 +156,7 @@ export struct AssetPanel {
           .fontSize(AppType.title)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppColor.text)
+          .accessibilityLevel('header')
         Text(Copy.fill(Copy.assets_drop_body, this.confirmName()))
           .fontSize(AppType.body)
           .fontColor(AppColor.text_secondary)
@@ -197,6 +207,7 @@ export struct AssetPanel {
         .onClick((): void => {
           this.onClose();
         })
+        .accessibilityText(Copy.assets_close)
 
       Column({ space: AppSpace.sm }) {
         Row({ space: AppSpace.sm }) {
@@ -205,6 +216,7 @@ export struct AssetPanel {
             .fontWeight(FontWeight.Bold)
             .fontColor(AppColor.text)
             .layoutWeight(1)
+            .accessibilityLevel('header')
           Text(Copy.assets_close)
             .fontSize(AppType.body)
             .fontColor(AppColor.accent_text)

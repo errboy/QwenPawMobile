@@ -19,29 +19,34 @@
 2. **手机不写桌面端全局配置**。`/workspace/running-config`、`/settings/upload-limit`
    等一律只读（`core/Wire.ets:124-126` 记录了原因）。
    反过来要说清一件**会**写回去的事：主页长按菜单里的 `重命名` / `置顶` / `归档` / `删除会话`
-   改的是桌面端那份会话目录，`删除` 两端同时消失且服务端不提供找回——所以这四个按钮
-   只能由用户本人点（[docs/04](docs/04-desktop-cooperation.md) §3 记了完整边界）。
+   改的是桌面端那份会话目录。删除后会话目录从两端删除；App 无恢复入口，服务端转录可能保留。
+   所以这四个按钮只能由用户本人点（[docs/04](docs/04-desktop-cooperation.md) §4 记了完整边界）。
 3. **网络权限最小**。只有 `INTERNET`、`GET_NETWORK_INFO`、`MICROPHONE`
    （`entry/src/main/module.json5:14-31`）。没有位置、通讯录、文件全量访问。
-4. **凭据字段在解析之前就丢掉**。桌面端 `/mcp` 的响应里 `env`、`headers`、`args` 这一类
-   携带密钥的字段不在 `MCPClientInfo` 上（`api/ComposerApi.ets:159-177` 逐字段挑），
-   所以这些值从不进入手机内存，也就无从显示、复制或回传。
+4. **敏感响应字段与登录凭据分开处理**。桌面端 `/mcp` 响应里的 `env`、`headers`、`args`
+   等敏感值会在原始 JSON 解析阶段短暂存在；解析后不写入 `MCPClientInfo`、日志或界面
+   （`api/ComposerApi.ets:159-177` 逐字段挑）。登录 token 和保存口令隔离进
+   `qwenpaw_secrets`，系统备份不包含该文件。它不是 HUKS 加密，能读应用沙箱的人仍可读明文。
 
 ## 3. 已知取舍与弱点（请如实阅读）
 
-### 3.1 登录口令在手机上明文存于应用私有 Preferences
+### 3.1 登录口令仍以明文存于应用私有 Preferences，但已排除系统备份
 
-`core/Prefs.ets:27` 的 `auth_password`，写入在 `:214 savePassword`。
-它和 bearer 令牌、服务器地址、用户名存在同一个偏好文件（`qwenpaw_store`）里。
+`auth_password`、bearer 令牌和 `signed_in` 现在放在独立的 `qwenpaw_secrets`。
+`SecretPrefs` 负责打开、迁移和读写（`core/Prefs.ets:13-15,87-174,314-349`）。
+服务器地址、用户名和一般设置仍放在 `qwenpaw_store`。升级时先把旧凭据复制并刷盘，
+再删除旧键；崩溃最多留下重复副本，不会把两份同时弄丢。
 
 - 为什么这么做：免登录体验——重开 App 直接进主页，不必每次敲口令；
-  而这个口令本来就是**局域网内一台自己家的机器**用的。
-- 风险：能读到应用沙箱内 Preferences 的人（root 过的设备、备份提取）能同时拿到
-  地址 + 账号 + 口令 + 令牌。
-- 现状缓解：Preferences 是应用私有目录，其他应用读不到；系统备份是否包含它取决于设备与用户设置。
-- **未做**：密钥库（HUKS）封装、生物识别解锁后回填、令牌失效即删口令。
-  如果你的场景把这台手机借给他人、或设备可能离开你的控制，请**不要保存口令**
-  （设置页留空，每次手输），或者干脆别用这个 App。
+  而这个口令本来是**局域网内一台自己家的机器**用的。
+- 风险：能读到应用沙箱的人（root 过的设备、备份提取）仍能拿到口令和令牌。
+  独立文件**不是 HUKS 加密**，也不防 root。
+- 系统备份：`backup_config.json` 排除 `qwenpaw_secrets`；备份前迁移旧凭据，
+  恢复后删除旧备份可能带回来的 `qwenpaw_store` 凭据，避免出现
+  `signed_in=true` 但令牌不在的假登录。**双机备份/恢复尚未真机验证。**
+- **未做**：HUKS 封装、生物识别解锁后回填、令牌失效即删口令。
+  如果手机可能借给他人或离开你的控制，请**不要保存口令**（设置页留空，每次手输），
+  或者干脆别用这个 App。
 
 ### 3.2 全程 HTTP，没有 TLS
 
@@ -180,7 +185,7 @@ git grep -nEi "(storePassword|keyPassword)[\"']?\s*[:=]\s*[\"'][^\"']+" -- '*.js
 
 - 手机自己**只**向用户填的那个服务器地址发请求，没有埋点、没有广告 SDK。
   但要说准：转录里若带绝对 `http(s)` 链接，图片/视频/音频会按那个链接直接加载
-  （`Parts.isDirectUrl()`，`model/Parts.ets:368` → `MediaLoader.isDirect()`（`media/MediaLoader.ets:84,107,122`）），
+  （`Parts.isDirectUrl()`，`model/Parts.ets:371` → `MediaLoader.isDirect()`（`media/MediaLoader.ets:77,89,112,132`）），
   也就是说**一条消息能让手机去访问第三方 URL** —— 那是消息内容，不是本 App 的遥测。
 - 本地存：服务器地址列表、账号、令牌、会话偏好、草稿、主题与布局开关，以及为播放而缓存的
   媒体字节和发出去也留着的录音（§3.6）。这些在主页那行「清理」进分类清理页，

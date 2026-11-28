@@ -55,8 +55,13 @@ export class MediaLoader {
   private readonly client: ApiClient;
   private readonly cache: MediaCache;
   private readonly pixmaps: Map<string, image.PixelMap> = new Map();
+  /** Evicted bitmaps stay alive here until every visible owner lets go. */
+  private readonly leased: Map<string, image.PixelMap> = new Map();
+  private readonly holders: Map<string, number> = new Map();
   /** Two bubbles for the same image must produce one request, not two. */
   private readonly inflight: Map<string, Promise<image.PixelMap>> = new Map();
+  /** A decode that started before clear() must not refill the cleared cache. */
+  private epoch: number = 0;
 
   constructor(client: ApiClient) {
     this.client = client;
@@ -107,8 +112,13 @@ export class MediaLoader {
     if (MediaLoader.isDirect(ref)) {
       return MediaValue.ofUrl(ref);
     }
-    const uri = await this.cache.uriFor(ref);
-    return uri.length === 0 ? MediaValue.failure() : MediaValue.ofUrl(uri);
+    try {
+      const uri = await this.cache.uriFor(ref);
+      return uri.length === 0 ? MediaValue.failure() : MediaValue.ofUrl(uri);
+    } catch (e) {
+      Log.warn(`[Media] 视频加载失败 ${this.cache.nameOf(ref)}: ${Failure.from(e as Object).message}`);
+      return MediaValue.failure();
+    }
   }
 
   /**
@@ -167,34 +177,89 @@ export class MediaLoader {
     return await this.cache.pathFor(ref);
   }
 
-  /** Logged-out or agent-switch cleanup: drop decoded bitmaps, keep nothing stale. */
+  /**
+   * A visible bubble or full-screen viewer owns one lease per message. The lease
+   * survives LRU eviction; the bitmap is released only after its last owner leaves.
+   */
+  retain(ref: string): void {
+    if (ref.length === 0) {
+      return;
+    }
+    this.holders.set(ref, (this.holders.get(ref) ?? 0) + 1);
+  }
+
+  release(ref: string): void {
+    const left = (this.holders.get(ref) ?? 0) - 1;
+    if (left > 0) {
+      this.holders.set(ref, left);
+      return;
+    }
+    this.holders.delete(ref);
+    const map = this.leased.get(ref);
+    if (map !== undefined) {
+      this.leased.delete(ref);
+      MediaLoader.releaseMap(map);
+    }
+  }
+
+  /** Logged-out or agent-switch cleanup: release everything no visible owner holds. */
   clear(): void {
-    this.pixmaps.clear();
+    this.epoch += 1;
     this.inflight.clear();
+    this.pixmaps.forEach((map: image.PixelMap, ref: string): void => {
+      if ((this.holders.get(ref) ?? 0) > 0) {
+        this.leased.set(ref, map);
+      } else {
+        MediaLoader.releaseMap(map);
+      }
+    });
+    this.pixmaps.clear();
+    this.leased.forEach((map: image.PixelMap, ref: string): void => {
+      if ((this.holders.get(ref) ?? 0) === 0) {
+        MediaLoader.releaseMap(map);
+        this.leased.delete(ref);
+      }
+    });
   }
 
   private async resolve(ref: string): Promise<MediaValue> {
-    const hit = this.pixmaps.get(ref);
+    const epoch = this.epoch;
+    const hit = this.reusableMap(ref);
     if (hit !== undefined) {
-      this.remember(ref, hit);
       return MediaValue.ofMap(hit);
     }
     const pending = this.inflight.get(ref);
     if (pending !== undefined) {
-      return MediaValue.ofMap(await pending);
+      const shared = await pending;
+      if (epoch !== this.epoch) {
+        // The creator releases a map made stale by clear(); waiters never own it.
+        return MediaValue.failure();
+      }
+      this.remember(ref, shared);
+      return MediaValue.ofMap(shared);
     }
     const job = this.fetch(ref);
     this.inflight.set(ref, job);
     try {
-      return MediaValue.ofMap(await job);
+      const map = await job;
+      if (epoch !== this.epoch) {
+        // This call created the job, so it is the shared map's only owner here.
+        MediaLoader.releaseMap(map);
+        return MediaValue.failure();
+      }
+      this.remember(ref, map);
+      return MediaValue.ofMap(map);
     } finally {
-      this.inflight.delete(ref);
+      // clear() may have made room for a newer request with the same reference.
+      if (this.inflight.get(ref) === job) {
+        this.inflight.delete(ref);
+      }
     }
   }
 
   private async fetch(ref: string): Promise<image.PixelMap> {
     const bytes = await this.client.fetchBytes(ref);
-    return this.decodeBytes(bytes, ref);
+    return this.decodeBytes(bytes);
   }
 
   /**
@@ -202,7 +267,8 @@ export class MediaLoader {
    * not those, so the payload is decoded here and never leaves the device.
    */
   private async decodeInline(ref: string): Promise<MediaValue> {
-    const hit = this.pixmaps.get(ref);
+    const epoch = this.epoch;
+    const hit = this.reusableMap(ref);
     if (hit !== undefined) {
       return MediaValue.ofMap(hit);
     }
@@ -216,38 +282,69 @@ export class MediaLoader {
       // a shared buffer, so the bytes are copied into one of their own.
       const buffer = new ArrayBuffer(packed.length);
       new Uint8Array(buffer).set(packed);
-      return MediaValue.ofMap(await this.decodeBytes(buffer, ref));
+      const map = await this.decodeBytes(buffer);
+      if (epoch !== this.epoch) {
+        MediaLoader.releaseMap(map);
+        return MediaValue.failure();
+      }
+      this.remember(ref, map);
+      return MediaValue.ofMap(map);
     } catch (e) {
       Log.warn(`[Media] 内嵌图片解码失败: ${Failure.from(e as Object).message}`);
       return MediaValue.failure();
     }
   }
 
-  private async decodeBytes(bytes: ArrayBuffer, ref: string): Promise<image.PixelMap> {
+  /** The caller owns the decoded map and either caches it or releases it once. */
+  private async decodeBytes(bytes: ArrayBuffer): Promise<image.PixelMap> {
     const source = image.createImageSource(bytes);
     try {
-      const map = await source.createPixelMap();
-      this.remember(ref, map);
-      return map;
+      return await source.createPixelMap();
     } finally {
       source.release();
     }
   }
 
+  private reusableMap(ref: string): image.PixelMap | undefined {
+    const cached = this.pixmaps.get(ref);
+    if (cached !== undefined) {
+      this.remember(ref, cached);
+      return cached;
+    }
+    const held = this.leased.get(ref);
+    if (held !== undefined) {
+      this.remember(ref, held);
+      return held;
+    }
+    return undefined;
+  }
+
   /**
    * Insertion order is the recency order: re-inserting moves a hit to the back,
-   * so the oldest entry is always the first key. An evicted PixelMap is only
-   * dropped from the map, not released, because a bubble may still be drawing it.
+   * so the oldest entry is always the first key. A leased bitmap leaves the cache
+   * but stays alive until its last visible owner releases it.
    */
   private remember(ref: string, map: image.PixelMap): void {
+    this.leased.delete(ref);
     this.pixmaps.delete(ref);
     this.pixmaps.set(ref, map);
     if (this.pixmaps.size <= MAX_CACHED) {
       return;
     }
-    for (const stale of this.pixmaps.keys()) {
-      this.pixmaps.delete(stale);
-      break;
+    const oldest = this.pixmaps.keys().next().value as string | undefined;
+    if (oldest === undefined) {
+      return;
     }
+    const stale = this.pixmaps.get(oldest) as image.PixelMap;
+    this.pixmaps.delete(oldest);
+    if ((this.holders.get(oldest) ?? 0) > 0) {
+      this.leased.set(oldest, stale);
+    } else {
+      MediaLoader.releaseMap(stale);
+    }
+  }
+
+  private static releaseMap(map: image.PixelMap): void {
+    map.release().catch((): void => {});
   }
 }

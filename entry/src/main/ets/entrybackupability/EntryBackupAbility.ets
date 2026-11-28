@@ -14,16 +14,19 @@
  */
 
 import { Log } from '../core/Log';
+import { Settings } from '../core/Prefs';
 import { BackupExtensionAbility, BundleVersion } from '@kit.CoreFileKit';
 
 export default class EntryBackupAbility extends BackupExtensionAbility {
   async onBackup() {
-    Log.info('Backup finished');
-    await Promise.resolve();
+    // Move any pre-upgrade credentials before the framework reads the sandbox.
+    await Settings.prepareBackup(this.context);
+    Log.info('Backup prepared; credentials excluded');
   }
 
   async onRestore(bundleVersion: BundleVersion) {
+    // Older archives may carry credentials in the general preferences file.
+    await Settings.discardRestoredCredentials(this.context);
     Log.info(`Restore finished, bundle version ${JSON.stringify(bundleVersion)}`);
-    await Promise.resolve();
   }
 }

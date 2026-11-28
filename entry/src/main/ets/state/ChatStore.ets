@@ -59,10 +59,22 @@ function partTemplates(): PartTemplates {
  * an older turn simply comes back the way it does on the desktop.
  */
 const MAX_SENT_MEDIA: number = 20;
+/** A delayed history row gets three reads, then waits for a page return or idle edge. */
+const MAX_CATCH_UP_ATTEMPTS: number = 3;
+
+/** One visible owner per message, even if a recycled list draws it more than once. */
+class MediaLease {
+  ref: string = '';
+  count: number = 0;
+}
 
 export class ChatStore implements RunSink, PollTarget {
   readonly ref: ChatRef;
   items: UiMessage[] = [];
+  /** Changes when row membership, order or tool-grouping shape changes. */
+  structureRev: number = 0;
+  /** Distinct media/file references currently in the transcript. */
+  assetCount: number = 0;
   approvals: ApprovalInfo[] = [];
   bgRunning: ChatSpec[] = [];
   phase: string = RunPhase.IDLE;
@@ -77,10 +89,35 @@ export class ChatStore implements RunSink, PollTarget {
    */
   mediaRev: number = 0;
 
-  /** The finish stamp this window last saw for its own chat, from the poller. */
+  /** The finish stamp this window has proved is already in its transcript. */
   private seenFinishedAt: string = '';
+  /** A newer finish stamp stays pending until history actually covers it. */
+  private pendingFinishedAt: string = '';
+  private catchUpAttempts: number = 0;
+  private catchUpTimer: number = -1;
   /** When history was last reloaded, so the poller does not fetch it twice. */
   private lastPullSec: number = 0;
+  /**
+   * History reads are shared, but a live update invalidates the read that was
+   * already in flight. Its late reply must not rebuild the list underneath a send
+   * or a stream. The next read gets a new ticket and a new request.
+   */
+  private historyTicket: number = 0;
+  private historyPull?: Promise<boolean>;
+  private liveRevision: number = 0;
+  private bootstrapSeq: number = 0;
+  private disposed: boolean = false;
+  /** Hidden idle stores remember the latest poll so page return can replay it. */
+  private lastSnapshot?: PollSnapshot;
+  /** Local echoes stay protected until their POST has really been submitted. */
+  private readonly pendingBubbles: Set<string> = new Set();
+  /** Each channel stays visible even while a streaming bubble has no media ref yet. */
+  private readonly visibleImageKeys: Set<string> = new Set();
+  private readonly visibleVideoKeys: Set<string> = new Set();
+  private audioTicket: number = 0;
+  private approvalTicket: number = 0;
+  /** Voice and attachment sends can overlap, so a boolean loses the last upload. */
+  private uploadsInFlight: number = 0;
 
   private readonly api: ChatApi;
   private readonly uploadApi: UploadApi;
@@ -89,6 +126,11 @@ export class ChatStore implements RunSink, PollTarget {
   private readonly audio: AudioPlayer;
   private readonly templates: PartTemplates;
   private readonly controller: RunController;
+  /** Message key -> current array position; rebuilt only when rows move. */
+  private readonly keyIndex: Map<string, number> = new Map();
+  /** Visible bubbles own media leases; off-screen history owns no decoded bitmap. */
+  private readonly imageLeases: Map<string, MediaLease> = new Map();
+  private readonly videoLeases: Map<string, MediaLease> = new Map();
   private views: Array<() => void> = [];
   private noticeSeq: number = 0;
   private clock: number = -1;
@@ -118,6 +160,13 @@ export class ChatStore implements RunSink, PollTarget {
       this.views.push(onChange);
     }
     this.startClock();
+    // The poller deliberately suppresses equal snapshots. A hidden idle store may
+    // have skipped the only notification carrying a newly finished remote turn.
+    if (this.lastSnapshot !== undefined) {
+      this.onPoll(this.lastSnapshot);
+      // Page return is a fresh look, not a retry delayed by the last history read.
+      this.resumeCatchUp(true);
+    }
   }
 
   detachView(onChange: () => void): void {
@@ -160,11 +209,54 @@ export class ChatStore implements RunSink, PollTarget {
     }
   }
 
+  hasViews(): boolean {
+    return this.views.length > 0;
+  }
+
+  /** Only a quiet, detached window may be dropped without losing user work. */
+  canEvict(): boolean {
+    return !this.disposed && !this.hasViews() && !this.loading && this.uploadsInFlight === 0
+      && !this.controller.busy() && this.historyPull === undefined;
+  }
+
+
   dispose(): void {
-    this.controller.dispose();
-    this.stopClock();
+    this.disposed = true;
     this.views = [];
+    this.clearCatchUpTimer();
+    this.pendingFinishedAt = '';
+    this.pendingBubbles.clear();
+    this.visibleImageKeys.clear();
+    this.visibleVideoKeys.clear();
+    this.audioTicket += 1;
+    this.approvalTicket += 1;
+    this.invalidateHistory();
+    this.stopClock();
     this.stopAudio();
+    this.releaseMediaLeases();
+    this.controller.dispose();
+    this.items = [];
+    this.keyIndex.clear();
+    this.approvals = [];
+    this.bgRunning = [];
+    this.assetCount = 0;
+    this.structureRev += 1;
+  }
+
+  /** Cache-file labels must survive an idle transcript being evicted. */
+  rememberLabels(out: Map<string, string>, nameOf: (ref: string) => string): void {
+    for (const item of this.items) {
+      ChatStore.label(out, nameOf, item.videoRef, Parts.leafOf(item.videoRef));
+      ChatStore.label(out, nameOf, item.audioRef, Parts.leafOf(item.audioRef));
+      ChatStore.label(out, nameOf, item.fileRef, Parts.shortPath(item.fileName));
+    }
+  }
+
+  private static label(out: Map<string, string>, nameOf: (ref: string) => string,
+    ref: string, label: string): void {
+    if (ref.length > 0 && label.length > 0) {
+      out.set(nameOf(ref), label);
+    }
   }
 
   // ---------- public actions ----------
@@ -173,8 +265,16 @@ export class ChatStore implements RunSink, PollTarget {
     return this.controller.busy();
   }
 
+  isDisposed(): boolean {
+    return this.disposed;
+  }
+
   /** Route params are known only after the page opens, so bind late too. */
   rebind(chatId: string, sessionId: string, userId: string): void {
+    if (chatId !== this.ref.chatId || sessionId !== this.ref.sessionId
+      || userId !== this.ref.userId) {
+      this.invalidateHistory();
+    }
     this.controller.bind(chatId, sessionId, userId);
   }
 
@@ -225,61 +325,99 @@ export class ChatStore implements RunSink, PollTarget {
   }
 
   async bootstrap(): Promise<void> {
+    const seq = ++this.bootstrapSeq;
     this.loading = true;
     this.emit();
     try {
-      const h: ChatHistory = await this.api.history(this.ref.chatId);
-      this.replaceFromHistory(h);
-      if (h.status === ChatStatus.RUNNING) {
+      const running = await this.resyncFromHistory();
+      if (running) {
         this.controller.adoptRunningHistory();
       }
     } catch (e) {
-      this.pushNotice(Copy.fill(Copy.notice_history_failed, Failure.from(e as Object).message),
-        NoticeTone.ERROR);
+      if (seq === this.bootstrapSeq) {
+        this.pushNotice(Copy.fill(Copy.notice_history_failed, Failure.from(e as Object).message),
+          NoticeTone.ERROR);
+      }
     } finally {
-      this.loading = false;
-      this.emit();
+      // A second bootstrap owns the spinner now; the older request cannot clear it.
+      if (seq === this.bootstrapSeq) {
+        this.loading = false;
+        this.resumeCatchUp();
+        this.emit();
+      }
     }
   }
 
   /** Send now, or interrupt the live run and queue this message behind it. */
   async send(ctx: common.Context | undefined, text: string,
     attachments: Attachment[]): Promise<void> {
+    if (this.disposed) {
+      return;
+    }
     const trimmed = text.trim();
     if (trimmed.length === 0 && attachments.length === 0) {
       return;
     }
     let uploads: UploadResult[] = [];
+    let pendingKey: string = '';
     if (attachments.length > 0) {
+      // Keep the window non-evictable until the request is really submitted. The
+      // local echo write is another await, and dropping the store in that gap used
+      // to dispose the controller just before the send reached it.
+      this.uploadsInFlight += 1;
       this.uploading = true;
       this.emit();
-      try {
-        uploads = await this.uploadApi.uploadAll(attachments);
-      } catch (e) {
-        this.uploading = false;
-        this.emit();
-        this.pushNotice(Copy.fill(Copy.notice_upload_failed, Failure.from(e as Object).message),
-          NoticeTone.ERROR);
+    }
+    try {
+      if (attachments.length > 0) {
+        try {
+          uploads = await this.uploadApi.uploadAll(attachments);
+        } catch (e) {
+          this.pushNotice(Copy.fill(Copy.notice_upload_failed,
+            Failure.from(e as Object).message), NoticeTone.ERROR);
+          return;
+        }
+      }
+      if (this.disposed) {
         return;
       }
-      this.uploading = false;
+      const mimes: string[] = attachments.map((a: Attachment): string => a.mime);
+      // The loop mode is a prefix on the text, not a field on the body, and a live
+      // run must not have a second command queued in front of it.
+      const wire = LoopModes.apply(trimmed, this.loopModes, this.controller.pref.loopSlash,
+        !this.controller.busy());
+      const parts = ChatApi.buildParts(wire, uploads, mimes);
+      const bubble = this.addUserBubble(wire, uploads, mimes);
+      pendingKey = bubble.key;
+      this.pendingBubbles.add(pendingKey);
+      // Recorded before the run opens: the point of the echo is that the media is
+      // still here after a reload, and a reload can happen the moment the turn ends.
+      // No context means no record, which costs a thumbnail and never the send.
+      let cid: string = '';
+      if (uploads.length > 0 && ctx !== undefined) {
+        try {
+          cid = await this.rememberSentMedia(ctx, bubble);
+        } catch (e) {
+          // The echo is a display aid. A preference failure must not eat the send.
+          this.pushNotice(Copy.fill(Copy.notice_media_echo_failed,
+            Failure.from(e as Object).message), NoticeTone.ERROR);
+        }
+      }
+      if (this.disposed) {
+        return;
+      }
+      this.controller.submit(bubble.key, parts, cid);
+    } finally {
+      if (pendingKey.length > 0) {
+        this.pendingBubbles.delete(pendingKey);
+      }
+      this.uploadsInFlight -= 1;
+      this.uploading = this.uploadsInFlight > 0;
+      if (!this.disposed) {
+        this.resumeCatchUp();
+        this.emit();
+      }
     }
-    const mimes: string[] = attachments.map((a: Attachment): string => a.mime);
-    // The loop mode is a prefix on the text, not a field on the body, and a live
-    // run must not have a second command queued in front of it.
-    const wire = LoopModes.apply(trimmed, this.loopModes, this.controller.pref.loopSlash,
-      !this.controller.busy());
-    const parts = ChatApi.buildParts(wire, uploads, mimes);
-    const bubble = this.addUserBubble(wire, uploads, mimes);
-    // Recorded before the run opens: the point of the echo is that the media is
-    // still here after a reload, and a reload can happen the moment the turn ends.
-    // No context means no record, which costs a thumbnail and never the send.
-    let cid: string = '';
-    if (uploads.length > 0 && ctx !== undefined) {
-      cid = await this.rememberSentMedia(ctx, bubble);
-    }
-    this.controller.submit(bubble.key, parts, cid);
-    this.emit();
   }
 
   recallQueued(key: string): void {
@@ -295,36 +433,58 @@ export class ChatStore implements RunSink, PollTarget {
    * here also silences whichever bubble was holding the speaker before.
    */
   async playAudio(m: UiMessage): Promise<void> {
-    if (m.audioRef.length === 0) {
+    if (this.disposed || m.audioRef.length === 0) {
       return;
     }
     if (this.audio.current() === m.key) {
+      this.audioTicket += 1;
+      m.audioPlaying = false;
       this.audio.stop();
+      this.emit();
       return;
     }
+    const ticket = ++this.audioTicket;
     const source = await this.media.audioSource(m.audioRef);
+    const held = this.messageAt(m.key);
+    if (this.disposed || ticket !== this.audioTicket || held === undefined
+      || held.audioRef !== m.audioRef) {
+      return;
+    }
     if (source.length === 0) {
       this.pushNotice(Copy.chat_audio_unavailable, NoticeTone.ERROR);
       return;
     }
-    m.audioPlaying = true;
+    held.audioPlaying = true;
     this.emit();
-    this.audio.play(m.key, source, (key: string): void => {
-      this.clearPlaying(key);
+    this.audio.play(held.key, source, (key: string): void => {
+      this.clearPlaying(key, ticket);
     }, (message: string): void => {
-      this.clearPlaying(m.key);
+      if (this.disposed || ticket !== this.audioTicket) {
+        return;
+      }
+      this.clearPlaying(held.key, ticket);
       this.pushNotice(Copy.fill(Copy.notice_audio_failed, message), NoticeTone.ERROR);
     });
   }
 
   /** Leaving a window must not leave its voice note playing behind the page. */
   stopAudio(): void {
-    if (this.audio.current().length > 0 && this.indexOf(this.audio.current()) >= 0) {
+    this.audioTicket += 1;
+    const current = this.audio.current();
+    const index = this.indexOf(current);
+    if (current.length > 0 && index >= 0) {
+      this.items[index].audioPlaying = false;
       this.audio.stop();
+      if (!this.disposed) {
+        this.emit();
+      }
     }
   }
 
-  private clearPlaying(key: string): void {
+  private clearPlaying(key: string, ticket: number): void {
+    if (this.disposed || ticket !== this.audioTicket) {
+      return;
+    }
     const index = this.indexOf(key);
     if (index >= 0) {
       this.items[index].audioPlaying = false;
@@ -348,32 +508,44 @@ export class ChatStore implements RunSink, PollTarget {
     try {
       const name = m.fileName.length > 0 ? m.fileName : m.fileRef;
       const path = await this.media.localPath(m.fileRef);
+      if (this.disposed) {
+        return;
+      }
       if (path.length === 0) {
         this.pushNotice(Copy.fill(Copy.assets_fetch_failed, Parts.leafOf(name)), NoticeTone.ERROR);
         return;
       }
       const detail = await Export.open(ctx as common.UIAbilityContext, path, name);
-      if (detail.length > 0) {
+      if (!this.disposed && detail.length > 0) {
         this.pushNotice(detail, NoticeTone.ERROR);
       }
     } finally {
       m.fileBusy = false;
-      this.emit();
+      if (!this.disposed) {
+        this.emit();
+      }
     }
   }
 
   /** The user's decision is never made for them: this only fires on a tap. */
   async decide(approval: ApprovalInfo, approved: boolean): Promise<void> {
+    const ticket = ++this.approvalTicket;
     const display = approval.tool_display_name.length > 0
       ? approval.tool_display_name : approval.tool_name;
     try {
       if (approved) {
         const resp = await this.approvalApi.approve(approval, this.ref.userId);
+        if (this.disposed || ticket !== this.approvalTicket) {
+          return;
+        }
         const serverMessage = Parts.str(resp.message);
         this.pushNotice(Copy.fill(Copy.approval_approved,
           serverMessage.length > 0 ? serverMessage : display), NoticeTone.MUTED);
       } else {
         await this.approvalApi.deny(approval, Copy.approval_denied_reason, this.ref.userId);
+        if (this.disposed || ticket !== this.approvalTicket) {
+          return;
+        }
         this.pushNotice(Copy.fill(Copy.approval_denied, display), NoticeTone.MUTED);
       }
       this.dropApproval(approval.request_id);
@@ -383,6 +555,9 @@ export class ChatStore implements RunSink, PollTarget {
         this.controller.attach();
       }
     } catch (e) {
+      if (this.disposed || ticket !== this.approvalTicket) {
+        return;
+      }
       this.pushNotice(Copy.fill(Copy.notice_approval_failed, Failure.from(e as Object).message),
         NoticeTone.ERROR);
     }
@@ -406,6 +581,13 @@ export class ChatStore implements RunSink, PollTarget {
   }
 
   onPoll(snapshot: PollSnapshot): void {
+    if (this.disposed) {
+      return;
+    }
+    this.lastSnapshot = snapshot;
+    if (!this.hasViews() && !this.controller.busy()) {
+      return;
+    }
     const mine: ApprovalInfo[] = [];
     const bg: ChatSpec[] = [];
     let running = false;
@@ -439,18 +621,91 @@ export class ChatStore implements RunSink, PollTarget {
    * only remaining evidence that the transcript moved without us.
    */
   private catchUpTurn(finishedAt: string): void {
-    if (finishedAt.length === 0 || finishedAt === this.seenFinishedAt) {
+    if (this.disposed || finishedAt.length === 0 || finishedAt === this.seenFinishedAt
+      || (this.pendingFinishedAt.length > 0 && finishedAt < this.pendingFinishedAt)) {
       return;
     }
-    const firstSighting = this.seenFinishedAt.length === 0;
-    this.seenFinishedAt = finishedAt;
-    if (firstSighting || this.controller.busy() || this.pulledRecently()) {
+    const newTarget = finishedAt !== this.pendingFinishedAt;
+    if (newTarget) {
+      this.pendingFinishedAt = finishedAt;
+      this.catchUpAttempts = 0;
+      this.clearCatchUpTimer();
+    }
+    if (this.loading || this.uploading || this.controller.busy() || this.historyPull !== undefined) {
       return;
     }
-    this.resyncFromHistory().catch((e: Object): void => {
-      this.pushNotice(Copy.fill(Copy.notice_history_failed, Failure.from(e).message),
-        NoticeTone.ERROR);
+    if (this.catchUpAttempts >= MAX_CATCH_UP_ATTEMPTS) {
+      return;
+    }
+    // A newly observed finish stamp may be newer than the just-loaded history.
+    // Only retries of the same target use the recent-read cooldown.
+    if (!newTarget && this.pulledRecently()) {
+      this.scheduleCatchUp();
+      return;
+    }
+    this.tryCatchUp();
+  }
+
+  /** A page return or a finished local run gets a fresh, bounded retry budget. */
+  resumeCatchUp(force: boolean = false): void {
+    if (this.disposed || this.pendingFinishedAt.length === 0 || this.loading
+      || this.uploading || this.controller.busy()) {
+      return;
+    }
+    if (this.catchUpAttempts >= MAX_CATCH_UP_ATTEMPTS) {
+      this.catchUpAttempts = 0;
+    }
+    this.clearCatchUpTimer();
+    if (this.historyPull !== undefined) {
+      return;
+    }
+    if (!force && this.pulledRecently()) {
+      this.scheduleCatchUp();
+    } else {
+      this.tryCatchUp();
+    }
+  }
+
+  private tryCatchUp(): void {
+    if (this.disposed || this.pendingFinishedAt.length === 0 || this.loading
+      || this.uploading || this.controller.busy() || this.historyPull !== undefined
+      || this.catchUpAttempts >= MAX_CATCH_UP_ATTEMPTS) {
+      return;
+    }
+    this.clearCatchUpTimer();
+    this.catchUpAttempts += 1;
+    this.resyncFromHistory().then((): void => {
+      if (!this.disposed && this.pendingFinishedAt.length > 0) {
+        this.scheduleCatchUp();
+      }
+    }).catch((e: Object): void => {
+      if (this.disposed || this.pendingFinishedAt.length === 0) {
+        return;
+      }
+      if (this.catchUpAttempts >= MAX_CATCH_UP_ATTEMPTS) {
+        this.pushNotice(Copy.fill(Copy.notice_history_failed, Failure.from(e).message),
+          NoticeTone.ERROR);
+      }
+      this.scheduleCatchUp();
     });
+  }
+
+  private scheduleCatchUp(): void {
+    if (this.disposed || this.pendingFinishedAt.length === 0
+      || this.catchUpAttempts >= MAX_CATCH_UP_ATTEMPTS || this.catchUpTimer >= 0) {
+      return;
+    }
+    this.catchUpTimer = setTimeout((): void => {
+      this.catchUpTimer = -1;
+      this.tryCatchUp();
+    }, POLL_INTERVAL_MS);
+  }
+
+  private clearCatchUpTimer(): void {
+    if (this.catchUpTimer >= 0) {
+      clearTimeout(this.catchUpTimer);
+      this.catchUpTimer = -1;
+    }
   }
 
   /** True while a reload from the run's own terminal frame still covers this turn. */
@@ -459,9 +714,44 @@ export class ChatStore implements RunSink, PollTarget {
       && Math.floor(Date.now() / 1000) - this.lastPullSec < POLL_INTERVAL_MS / 1000;
   }
 
+  /** Only a history row at or beyond the observed finish stamp proves coverage. */
+  private coversFinishedAt(h: ChatHistory, target: string): boolean {
+    let hasStamp = false;
+    for (const m of h.messages) {
+      const stamp = Parts.str(m.metadata?.finished_at);
+      if (stamp.length > 0) {
+        hasStamp = true;
+        if (stamp >= target) {
+          return true;
+        }
+      }
+    }
+    if (hasStamp) {
+      return false;
+    }
+    // Older servers did not put finished_at on messages. A successful idle,
+    // non-empty read is the best evidence available there; a failed or stale read
+    // never reaches this fallback.
+    return !this.controller.busy() && h.status !== ChatStatus.RUNNING && h.messages.length > 0;
+  }
+
+  private commitCoveredHistory(h: ChatHistory, target: string): void {
+    if (target.length === 0 || !this.coversFinishedAt(h, target)) {
+      return;
+    }
+    this.seenFinishedAt = target;
+    this.pendingFinishedAt = '';
+    this.catchUpAttempts = 0;
+    this.clearCatchUpTimer();
+  }
+
   // ---------- RunSink ----------
 
   applyUpsert(u: Upsert): void {
+    if (this.disposed) {
+      return;
+    }
+    this.bumpLive();
     const index = this.indexOf(u.key);
     if (index < 0) {
       const created = new UiMessage();
@@ -480,38 +770,47 @@ export class ChatStore implements RunSink, PollTarget {
       // phone stamps its own. The reload that follows replaces it with the server's.
       created.stamp = nowStamp();
       this.push(created);
-      this.requestImage(created);
-      this.requestVideo(created);
+      this.ensureVisibleMedia(created);
       this.emit();
       return;
     }
     const held = this.items[index];
+    const kindChanged = held.kind !== u.kind;
+    let assetsChanged = false;
     held.kind = u.kind;
     held.name = u.name;
     held.text = u.text;
     held.streaming = u.streaming;
     if (u.imageUrl.length > 0 && held.imageRef !== u.imageUrl) {
-      held.imageRef = u.imageUrl;
-      held.image = undefined;
-      held.imageRequested = false;
-      this.requestImage(held);
+      this.replaceImageRef(held, u.imageUrl);
+      assetsChanged = true;
     }
     if (u.videoUrl.length > 0) {
       const moved = held.videoRef !== u.videoUrl;
       held.videoRef = u.videoUrl;
       if (moved) {
-        held.video = undefined;
-        held.videoRequested = false;
-        this.requestVideo(held);
+        this.replaceVideoRef(held, u.videoUrl);
+        assetsChanged = true;
       }
     }
-    if (u.audioUrl.length > 0) {
+    if (u.audioUrl.length > 0 && held.audioRef !== u.audioUrl) {
       held.audioRef = u.audioUrl;
+      assetsChanged = true;
     }
     if (u.fileUrl.length > 0 || u.fileName.length > 0) {
+      if (held.fileRef !== u.fileUrl) {
+        assetsChanged = true;
+      }
       held.fileRef = u.fileUrl;
       held.fileName = u.fileName;
     }
+    if (assetsChanged) {
+      this.recountAssets();
+    }
+    if (kindChanged || assetsChanged) {
+      this.structureRev += 1;
+    }
+    this.ensureVisibleMedia(held);
     this.emit();
   }
 
@@ -520,7 +819,11 @@ export class ChatStore implements RunSink, PollTarget {
     if (index < 0) {
       return;
     }
-    this.items[index].kind = UiKind.QUEUED;
+    const held = this.items[index];
+    if (held.kind !== UiKind.QUEUED) {
+      held.kind = UiKind.QUEUED;
+      this.structureRev += 1;
+    }
     this.emit();
   }
 
@@ -530,12 +833,20 @@ export class ChatStore implements RunSink, PollTarget {
       return;
     }
     const m = this.items[index];
-    m.kind = m.text.length > 0 ? UiKind.TEXT : UiKind.QUEUED;
+    const kind = m.text.length > 0 ? UiKind.TEXT : UiKind.QUEUED;
+    if (m.kind !== kind) {
+      m.kind = kind;
+      this.structureRev += 1;
+    }
     m.streaming = false;
     this.emit();
   }
 
   forgetBubble(key: string): void {
+    this.visibleImageKeys.delete(key);
+    this.visibleVideoKeys.delete(key);
+    this.dropImageLease(key);
+    this.dropVideoLease(key);
     const index = this.indexOf(key);
     if (index >= 0) {
       this.spliceAt(index);
@@ -560,6 +871,10 @@ export class ChatStore implements RunSink, PollTarget {
   }
 
   onRunFinished(status: string, errorText: string): void {
+    if (this.disposed) {
+      return;
+    }
+    this.bumpLive();
     this.finishStreaming();
     if (status === RunStatus.FAILED) {
       this.pushNotice(Copy.fill(Copy.notice_generation_failed,
@@ -609,6 +924,7 @@ export class ChatStore implements RunSink, PollTarget {
       return;
     }
     this.items = kept;
+    this.reindex();
     this.emit();
   }
 
@@ -617,15 +933,81 @@ export class ChatStore implements RunSink, PollTarget {
   }
 
   onPhase(phase: string): void {
+    if (this.disposed) {
+      return;
+    }
+    if (phase === RunPhase.STREAMING) {
+      this.bumpLive();
+    }
     this.phase = phase;
+    if (phase === RunPhase.IDLE) {
+      // finish() drains a queued send synchronously after this callback. Let that
+      // submit claim the run before a history rebuild is allowed to start.
+      Promise.resolve().then((): void => {
+        this.resumeCatchUp();
+      });
+    }
     this.emit();
   }
 
   async resyncFromHistory(): Promise<boolean> {
+    if (this.disposed) {
+      return false;
+    }
     this.lastPullSec = Math.floor(Date.now() / 1000);
-    const h: ChatHistory = await this.api.history(this.ref.chatId);
-    this.replaceFromHistory(h);
-    return h.status === ChatStatus.RUNNING;
+    if (this.historyPull !== undefined) {
+      return this.historyPull;
+    }
+    const ticket = ++this.historyTicket;
+    const revision = this.liveRevision;
+    const target = this.pendingFinishedAt;
+    const pull = this.loadHistory(ticket, revision, target);
+    this.historyPull = pull;
+    const clear = (): void => {
+      if (this.historyPull === pull) {
+        this.historyPull = undefined;
+      }
+    };
+    pull.then(clear, clear);
+    return pull;
+  }
+
+  /** One network read. Only the still-current ticket and finish target may publish. */
+  private async loadHistory(ticket: number, revision: number, target: string): Promise<boolean> {
+    try {
+      const h: ChatHistory = await this.api.history(this.ref.chatId);
+      if (!this.isHistoryCurrent(ticket, revision, target)) {
+        // A newer finish stamp may have arrived while this read was in flight. Its
+        // legacy no-stamp fallback must never certify that newer target as covered.
+        this.lastPullSec = 0;
+        return false;
+      }
+      this.replaceFromHistory(h);
+      this.commitCoveredHistory(h, target);
+      return h.status === ChatStatus.RUNNING;
+    } catch (e) {
+      if (!this.isHistoryCurrent(ticket, revision, target)) {
+        this.lastPullSec = 0;
+        return false;
+      }
+      throw Failure.from(e);
+    }
+  }
+
+  private isHistoryCurrent(ticket: number, revision: number, target: string): boolean {
+    return !this.disposed && ticket === this.historyTicket && revision === this.liveRevision
+      && target === this.pendingFinishedAt;
+  }
+
+  /** A send, stream frame or terminal verdict makes an older snapshot unsafe. */
+  private bumpLive(): void {
+    this.liveRevision += 1;
+    this.invalidateHistory();
+  }
+
+  private invalidateHistory(): void {
+    this.historyTicket += 1;
+    this.historyPull = undefined;
   }
 
   // ---------- internals ----------
@@ -633,9 +1015,14 @@ export class ChatStore implements RunSink, PollTarget {
   /** Rebuild from the server, keeping queued sends so a retry cannot eat them. */
   private replaceFromHistory(h: ChatHistory): void {
     const rebuilt: UiMessage[] = [];
+    const previous: Map<string, UiMessage> = new Map();
+    for (const m of this.items) {
+      previous.set(m.key, m);
+    }
     for (const m of h.messages) {
       const ui = this.toUi(m);
       if (ui !== undefined) {
+        this.restoreVisibleMedia(ui, previous.get(ui.key));
         rebuilt.push(ui);
       }
     }
@@ -645,16 +1032,86 @@ export class ChatStore implements RunSink, PollTarget {
       // lines the user had just been told about. An undelivered send is kept for
       // the same reason: the server has no copy of it, so history cannot bring it
       // back either.
-      if (m.kind === UiKind.QUEUED || m.kind === UiKind.NOTICE || m.undelivered) {
+      if (m.kind === UiKind.QUEUED || m.kind === UiKind.NOTICE || m.undelivered
+        || this.pendingBubbles.has(m.key)) {
         rebuilt.push(m);
       }
     }
     this.items = rebuilt;
-    for (const m of rebuilt) {
-      this.requestImage(m);
-      this.requestVideo(m);
+    this.reindex();
+    this.recountAssets();
+    this.pruneMediaLeases();
+    for (const m of this.items) {
+      this.ensureVisibleMedia(m);
     }
     this.emit();
+  }
+
+  /** A row history removed must not keep a decoded image or video request alive. */
+  private pruneMediaLeases(): void {
+    for (const key of Array.from(this.imageLeases.keys())) {
+      if (this.indexOf(key) < 0) {
+        this.dropImageLease(key);
+      }
+    }
+    for (const key of Array.from(this.videoLeases.keys())) {
+      if (this.indexOf(key) < 0) {
+        this.dropVideoLease(key);
+      }
+    }
+    for (const key of Array.from(this.visibleImageKeys)) {
+      if (this.indexOf(key) < 0) {
+        this.visibleImageKeys.delete(key);
+      }
+    }
+    for (const key of Array.from(this.visibleVideoKeys)) {
+      if (this.indexOf(key) < 0) {
+        this.visibleVideoKeys.delete(key);
+      }
+    }
+  }
+
+  /**
+   * A LazyForEach subtree can be rebound to a new UiMessage without running its
+   * appear callback again. Carry the visible media across a history rebuild, and
+   * start a fresh request when the old decode was still in flight.
+   */
+  private restoreVisibleMedia(ui: UiMessage, old: UiMessage | undefined): void {
+    if (old === undefined) {
+      return;
+    }
+    const imageLease = this.imageLeases.get(ui.key);
+    if (imageLease !== undefined) {
+      const nextRef = ui.imageRef;
+      old.imageTicket += 1;
+      old.imageLoading = false;
+      if (nextRef === imageLease.ref) {
+        if (old.image !== undefined && !old.image.failed && !old.image.isEmpty()) {
+          ui.image = old.image;
+        } else {
+          this.requestImage(ui);
+        }
+      } else {
+        // The server's current reference wins, including an empty one. Keeping the
+        // old ref here made a deleted attachment reappear after every reload.
+        this.replaceImageRef(ui, nextRef);
+      }
+    }
+    const videoLease = this.videoLeases.get(ui.key);
+    if (videoLease !== undefined) {
+      const nextRef = ui.videoRef;
+      old.videoTicket += 1;
+      old.videoLoading = false;
+      if (nextRef === videoLease.ref) {
+        if (old.video !== undefined && !old.video.failed && !old.video.isEmpty()) {
+          ui.video = old.video;
+        } else {
+          this.requestVideo(ui);
+        }
+      } else {
+        this.replaceVideoRef(ui, nextRef);
+      }
+    }
   }
 
   private toUi(src: ChatMessageModel): UiMessage | undefined {
@@ -735,6 +1192,7 @@ export class ChatStore implements RunSink, PollTarget {
    * type this bubble has to show — the stored name is the server's to choose.
    */
   private addUserBubble(text: string, uploads: UploadResult[], mimes: string[]): UiMessage {
+    this.bumpLive();
     const m = new UiMessage();
     m.key = `local_${Date.now()}_${this.noticeSeq}`;
     this.noticeSeq += 1;
@@ -761,8 +1219,6 @@ export class ChatStore implements RunSink, PollTarget {
     }
     m.text = `${text}${labels}`;
     this.push(m);
-    this.requestImage(m);
-    this.requestVideo(m);
     return m;
   }
 
@@ -789,10 +1245,16 @@ export class ChatStore implements RunSink, PollTarget {
     rec.fileRef = bubble.fileRef;
     rec.fileName = bubble.fileName;
     const pref = this.controller.pref;
+    const previous = pref.sentMedia;
     const kept = pref.sentMedia.concat([rec]);
     pref.sentMedia = kept.length > MAX_SENT_MEDIA
       ? kept.slice(kept.length - MAX_SENT_MEDIA) : kept;
-    await ChatPreferences.set(ctx, pref);
+    try {
+      await ChatPreferences.set(ctx, pref);
+    } catch (e) {
+      pref.sentMedia = previous;
+      throw Failure.from(e);
+    }
     return rec.cid;
   }
 
@@ -824,33 +1286,240 @@ export class ChatStore implements RunSink, PollTarget {
     }
   }
 
-  /** Header-authenticated byte fetch -> PixelMap; never a token in a URL. */
-  private requestImage(m: UiMessage): void {
-    if (m.imageRef.length === 0 || m.imageRequested) {
+  /** Called by a mounted bubble. Off-screen history never starts a media fetch. */
+  setImageVisible(key: string, visible: boolean): void {
+    if (this.disposed) {
       return;
     }
-    m.imageRequested = true;
-    this.media.load(m.imageRef).then((value: MediaValue): void => {
+    const m = this.messageAt(key);
+    if (m === undefined) {
+      // A recycled bubble can report invisible after history already removed it.
+      if (!visible) {
+        this.visibleImageKeys.delete(key);
+        this.dropImageLease(key);
+      }
+      return;
+    }
+    if (!visible) {
+      this.visibleImageKeys.delete(key);
+      this.dropImageLease(key);
+      return;
+    }
+    // Remember visibility before checking the ref: a text-only streaming bubble can
+    // gain an image later without another appear callback.
+    this.visibleImageKeys.add(key);
+    this.ensureImageMedia(m);
+  }
+
+  /** Video bytes use the same visibility rule; only images need a native lease. */
+  setVideoVisible(key: string, visible: boolean): void {
+    if (this.disposed) {
+      return;
+    }
+    const m = this.messageAt(key);
+    if (m === undefined) {
+      if (!visible) {
+        this.visibleVideoKeys.delete(key);
+        this.dropVideoLease(key);
+      }
+      return;
+    }
+    if (!visible) {
+      this.visibleVideoKeys.delete(key);
+      this.dropVideoLease(key);
+      return;
+    }
+    this.visibleVideoKeys.add(key);
+    this.ensureVideoMedia(m);
+  }
+
+  /** Reconcile a visible row after history reload or a streamed media reference. */
+  private ensureVisibleMedia(m: UiMessage): void {
+    if (this.visibleImageKeys.has(m.key)) {
+      this.ensureImageMedia(m);
+    }
+    if (this.visibleVideoKeys.has(m.key)) {
+      this.ensureVideoMedia(m);
+    }
+  }
+
+  private ensureImageMedia(m: UiMessage): void {
+    if (m.imageRef.length === 0) {
+      this.dropImageLease(m.key);
+      return;
+    }
+    let lease = this.imageLeases.get(m.key);
+    if (lease !== undefined && lease.ref !== m.imageRef) {
+      this.replaceImageRef(m, m.imageRef);
+      lease = this.imageLeases.get(m.key);
+    }
+    if (lease === undefined) {
+      lease = new MediaLease();
+      lease.ref = m.imageRef;
+      lease.count = 1;
+      this.imageLeases.set(m.key, lease);
+      this.media.retain(lease.ref);
+    }
+    if (m.image === undefined && !m.imageLoading) {
+      this.requestImage(m);
+    }
+  }
+
+  private ensureVideoMedia(m: UiMessage): void {
+    if (m.videoRef.length === 0) {
+      this.dropVideoLease(m.key);
+      return;
+    }
+    let lease = this.videoLeases.get(m.key);
+    if (lease !== undefined && lease.ref !== m.videoRef) {
+      this.replaceVideoRef(m, m.videoRef);
+      lease = this.videoLeases.get(m.key);
+    }
+    if (lease === undefined) {
+      lease = new MediaLease();
+      lease.ref = m.videoRef;
+      lease.count = 1;
+      this.videoLeases.set(m.key, lease);
+    }
+    if (m.video === undefined && !m.videoLoading) {
+      this.requestVideo(m);
+    }
+  }
+
+  private dropImageLease(key: string): void {
+    const lease = this.imageLeases.get(key);
+    if (lease !== undefined) {
+      this.media.release(lease.ref);
+      this.imageLeases.delete(key);
+    }
+    const m = this.messageAt(key);
+    if (m !== undefined && (m.image !== undefined || m.imageLoading)) {
+      m.image = undefined;
+      m.imageTicket += 1;
+      m.imageLoading = false;
+    }
+  }
+
+  private dropVideoLease(key: string): void {
+    this.videoLeases.delete(key);
+    const m = this.messageAt(key);
+    if (m !== undefined && (m.video !== undefined || m.videoLoading)) {
+      m.video = undefined;
+      m.videoTicket += 1;
+      m.videoLoading = false;
+    }
+  }
+
+  private messageAt(key: string): UiMessage | undefined {
+    const index = this.indexOf(key);
+    return index < 0 ? undefined : this.items[index];
+  }
+
+  private replaceImageRef(m: UiMessage, ref: string): void {
+    const lease = this.imageLeases.get(m.key);
+    if (ref.length === 0) {
+      this.dropImageLease(m.key);
+      m.imageRef = '';
+      return;
+    }
+    if (lease !== undefined && lease.ref !== ref) {
+      this.media.release(lease.ref);
+      lease.ref = ref;
+      this.media.retain(ref);
+    }
+    m.imageRef = ref;
+    m.image = undefined;
+    m.imageTicket += 1;
+    m.imageLoading = false;
+    if (lease !== undefined && lease.count > 0) {
+      this.requestImage(m);
+    }
+  }
+
+  private replaceVideoRef(m: UiMessage, ref: string): void {
+    const lease = this.videoLeases.get(m.key);
+    if (ref.length === 0) {
+      this.dropVideoLease(m.key);
+      m.videoRef = '';
+      return;
+    }
+    if (lease !== undefined) {
+      lease.ref = ref;
+    }
+    m.videoRef = ref;
+    m.video = undefined;
+    m.videoTicket += 1;
+    m.videoLoading = false;
+    if (lease !== undefined && lease.count > 0) {
+      this.requestVideo(m);
+    }
+  }
+
+  /** Header-authenticated byte fetch -> PixelMap; never a token in a URL. */
+  private requestImage(m: UiMessage): void {
+    const ref = m.imageRef;
+    const ticket = ++m.imageTicket;
+    m.imageLoading = true;
+    this.media.load(ref).then((value: MediaValue): void => {
+      if (ticket !== m.imageTicket) {
+        return;
+      }
+      m.imageLoading = false;
+      if (!this.imageVisible(m.key, ref)) {
+        return;
+      }
       m.image = value;
       this.mediaRev += 1;
       this.emit();
     });
   }
 
-  /**
-   * Same byte path as an image, but the result is a file the player opens rather
-   * than a bitmap: a Video component cannot carry the bearer header.
-   */
+  /** A Video component cannot carry the bearer header, so its bytes become a file. */
   private requestVideo(m: UiMessage): void {
-    if (m.videoRef.length === 0 || m.videoRequested) {
-      return;
-    }
-    m.videoRequested = true;
-    this.media.videoSource(m.videoRef).then((value: MediaValue): void => {
+    const ref = m.videoRef;
+    const ticket = ++m.videoTicket;
+    m.videoLoading = true;
+    this.media.videoSource(ref).then((value: MediaValue): void => {
+      if (ticket !== m.videoTicket) {
+        return;
+      }
+      m.videoLoading = false;
+      if (!this.videoVisible(m.key, ref)) {
+        return;
+      }
       m.video = value;
       this.mediaRev += 1;
       this.emit();
     });
+  }
+
+  private imageVisible(key: string, ref: string): boolean {
+    const lease = this.imageLeases.get(key);
+    return !this.disposed && lease !== undefined && lease.count > 0 && lease.ref === ref;
+  }
+
+  private videoVisible(key: string, ref: string): boolean {
+    const lease = this.videoLeases.get(key);
+    return !this.disposed && lease !== undefined && lease.count > 0 && lease.ref === ref;
+  }
+
+  private releaseMediaLeases(): void {
+    for (const lease of this.imageLeases.values()) {
+      this.media.release(lease.ref);
+    }
+    for (const lease of this.videoLeases.values()) {
+      lease.count = 0;
+    }
+    this.imageLeases.clear();
+    this.videoLeases.clear();
+    for (const m of this.items) {
+      m.image = undefined;
+      m.video = undefined;
+      m.imageTicket += 1;
+      m.videoTicket += 1;
+      m.imageLoading = false;
+      m.videoLoading = false;
+    }
   }
 
   private finishStreaming(): void {
@@ -862,25 +1531,59 @@ export class ChatStore implements RunSink, PollTarget {
   }
 
   private indexOf(key: string): number {
+    const index = this.keyIndex.get(key);
+    return index === undefined ? -1 : index;
+  }
+
+  /** Bulk row replacements rebuild the key index and invalidate cached view rows. */
+  private reindex(): void {
+    this.keyIndex.clear();
     for (let i = 0; i < this.items.length; i++) {
-      if (this.items[i].key === key) {
-        return i;
+      const key = this.items[i].key;
+      if (!this.keyIndex.has(key)) {
+        this.keyIndex.set(key, i);
       }
     }
-    return -1;
+    this.structureRev += 1;
+  }
+
+  /** Same distinct-reference rule as the asset panel, without touching files. */
+  private recountAssets(): void {
+    const seen: Set<string> = new Set();
+    for (const m of this.items) {
+      ChatStore.addAsset(seen, ContentType.IMAGE, m.imageRef);
+      ChatStore.addAsset(seen, ContentType.VIDEO, m.videoRef);
+      ChatStore.addAsset(seen, ContentType.AUDIO, m.audioRef);
+      ChatStore.addAsset(seen, ContentType.FILE, m.fileRef);
+    }
+    this.assetCount = seen.size;
+  }
+
+  private static addAsset(seen: Set<string>, kind: string, ref: string): void {
+    if (ref.length > 0 && !ref.startsWith('data:')) {
+      seen.add(`${kind}_${ref}`);
+    }
   }
 
   /** New array reference, or the page's @State would not see the change. */
   private push(msg: UiMessage): void {
     const copy = this.items.slice();
+    const index = copy.length;
     copy.push(msg);
     this.items = copy;
+    if (!this.keyIndex.has(msg.key)) {
+      this.keyIndex.set(msg.key, index);
+    }
+    this.structureRev += 1;
+    this.recountAssets();
   }
 
   private spliceAt(index: number): void {
     const copy = this.items.slice();
     copy.splice(index, 1);
     this.items = copy;
+    this.reindex();
+    this.recountAssets();
     this.emit();
   }
 
@@ -896,6 +1599,9 @@ export class ChatStore implements RunSink, PollTarget {
   }
 
   private pushNotice(text: string, tone: string): void {
+    if (this.disposed) {
+      return;
+    }
     const m = new UiMessage();
     m.key = `notice_${Date.now()}_${this.noticeSeq}`;
     this.noticeSeq += 1;

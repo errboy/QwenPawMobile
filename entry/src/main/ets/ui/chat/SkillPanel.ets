@@ -58,6 +58,9 @@ export struct SkillPanel {
     .onClick((): void => {
       this.onPick(row.name);
     })
+    .accessibilityGroup(true)
+    .accessibilityText(Copy.fill(Copy.a11y_skill_pick, row.name))
+    .accessibilityDescription(row.description)
   }
 
   build() {
@@ -68,6 +71,7 @@ export struct SkillPanel {
         .width('100%')
         .height('100%')
         .backgroundColor(AppColor.scrim)
+        .accessibilityLevel('no')
         .onClick((): void => {
           this.onClose();
         })
@@ -79,6 +83,7 @@ export struct SkillPanel {
             .fontWeight(FontWeight.Bold)
             .fontColor(AppColor.text)
             .layoutWeight(1)
+            .accessibilityLevel('header')
           Text(Copy.skills_close)
             .fontSize(AppType.body)
             .fontColor(AppColor.accent_text)

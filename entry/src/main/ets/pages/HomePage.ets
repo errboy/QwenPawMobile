@@ -93,8 +93,14 @@ struct HomePage {
     this.hub().app.detachView(this.pull);
   }
 
+  /** A covered page keeps its state but does not receive every poll snapshot. */
+  onPageHide(): void {
+    this.hub().app.detachView(this.pull);
+  }
+
   /** Coming back from a chat: the foreground pointer and statuses may have moved. */
   onPageShow(): void {
+    this.hub().app.attachView(this.pull);
     this.sync();
     this.refreshStorage();
     this.hub().poller.poke();
@@ -510,6 +516,7 @@ struct HomePage {
   headerButtons() {
     AppButton({
       label: Copy.home_theme,
+      a11yLabel: Copy.a11y_theme_picker,
       quiet: true,
       onTap: (): void => {
         this.themeOpen = true;
@@ -558,6 +565,7 @@ struct HomePage {
             .fontSize(AppType.title)
             .fontWeight(FontWeight.Bold)
             .fontColor(AppColor.text)
+            .accessibilityLevel('header')
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
@@ -573,6 +581,8 @@ struct HomePage {
         .fontSize(AppType.caption)
         .fontColor(AppColor.text_tertiary)
         .width('100%')
+        // The visible line carries the address; the spoken summary must not.
+        .accessibilityText(this.offline ? Copy.a11y_server_offline : Copy.a11y_server_summary)
 
       // Wrapping, not one Row: a long agent name takes the whole row and the
       // status chips — the approval one being this page's only way in to pending
@@ -589,6 +599,8 @@ struct HomePage {
             .fontColor(AppColor.accent_text)
             .selected(this.agentIndex())
             .constraintSize({ maxWidth: '100%' })
+            .accessibilityText(Copy.a11y_agent_picker)
+            .accessibilityDescription(Copy.fill(Copy.a11y_current_value, this.agentText))
             .onSelect((index: number): void => {
               this.pickAgent(index);
             })
@@ -606,6 +618,7 @@ struct HomePage {
             .fontSize(AppType.caption)
             .fontColor(AppColor.error_text)
             .margin({ left: AppSpace.sm })
+            .accessibilityText(Copy.fillN(Copy.a11y_pending_approvals, this.pendingCount))
             .onClick(() => {
               this.jumpToApproval();
             })
@@ -615,6 +628,7 @@ struct HomePage {
             .fontSize(AppType.caption)
             .fontColor(AppColor.success)
             .margin({ left: AppSpace.sm })
+            .accessibilityText(Copy.fillN(Copy.a11y_background_running, this.bgCount))
         }
       }
       .width('100%')
@@ -667,6 +681,10 @@ struct HomePage {
     .onClick(() => {
       this.toggleCompact();
     })
+    .accessibilityGroup(true)
+    .accessibilityText(this.compact ? Copy.a11y_view_all : Copy.a11y_view_main)
+    .accessibilityDescription(this.compact
+      ? Copy.fillN(Copy.home_collapsed_hint, this.hiddenCount()) : '')
   }
 
   @Builder
@@ -710,6 +728,12 @@ struct HomePage {
     .onClick(() => {
       this.toggleGroup(group.key);
     })
+    .accessibilityGroup(true)
+    .accessibilityText(Copy.fill2(
+      this.isExpanded(group.key) ? Copy.a11y_group_collapse : Copy.a11y_group_expand,
+      group.label, `${this.chatsOf(group).length}`))
+    .accessibilityDescription(this.runningIn(group) > 0 && this.wBp !== Bp.xs
+      ? Copy.fillN(Copy.a11y_running_sessions, this.runningIn(group)) : '')
   }
 
   /**
@@ -734,6 +758,7 @@ struct HomePage {
 
       AppButton({
         label: Copy.home_storage_clear,
+        a11yLabel: Copy.a11y_cleanup_open,
         quiet: true,
         onTap: (): void => {
           this.openCleanup();
@@ -778,6 +803,8 @@ struct HomePage {
     .backgroundColor(AppColor.surface_subtle)
     .border({ width: AppLine.thin, color: AppColor.border_subtle })
     .borderRadius(AppRadius.row)
+    .accessibilityGroup(true)
+    .accessibilityText(Copy.fillN(Copy.a11y_running_sessions, this.sections.band.length))
   }
 
   /**
@@ -793,6 +820,7 @@ struct HomePage {
           .fontSize(AppType.title)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppColor.text)
+          .accessibilityLevel('header')
         Text(Copy.fill2(Copy.home_group_title, name, stamp))
           .fontSize(AppType.caption)
           .fontColor(AppColor.text_tertiary)
@@ -855,6 +883,7 @@ struct HomePage {
           .fontSize(AppType.title)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppColor.text)
+          .accessibilityLevel('header')
         Text(Copy.fill(Copy.delete_body, name))
           .fontSize(AppType.body)
           .fontColor(AppColor.text_secondary)

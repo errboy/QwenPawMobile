@@ -1,305 +1,228 @@
 # 07 · 服务端契约
 
-本工程对接的是 **QwenPaw v2.2.2-beta.4** 的本地 HTTP 服务。所有路径都相对
-`{server}/api`，端点常量集中在 `core/Wire.ets:93-116`，页面里不出现裸 URL。
-
-## 1. 端点表
-
-| 方法 | 路径 | 用途 | 调用方 |
-| --- | --- | --- | --- |
-| GET | `/auth/status` | 是否开了鉴权、有没有用户。**登录的前置**，也是局域网扫描的探针 | `AuthApi.ets:17`、`LanScan.ets` |
-| POST | `/auth/login` | 换 bearer 令牌 | `AuthApi.ets:27` |
-| GET | `/agents` | 智能体列表 | `AgentApi.ets:17` |
-| GET | `/chats` | 会话列表（全 App 每 10s 一次，见 §4）。带 `include_app_owned=false`，**归档的那份也在这里**（服务端默认不滤），手机按 `archived` 自己分桶 | `ChatApi.ets:34` |
-| POST | `/chats` | 新建会话，**id 由服务端发** | `ChatApi.ets:90` |
-| PUT | `/chats/{id}` | 改标题 / 置顶（一次一个字段，见 §1.1） | `ChatApi.ets:52,58` |
-| POST | `/chats/{id}/archive`、`/unarchive` | 归档与取消归档；**跑着的时候归档是 409** | `ChatApi.ets:65,71` |
-| DELETE | `/chats/{id}` | 删除这条会话（手机与电脑同时没了，服务端不提供找回） | `ChatApi.ets:81` |
-| GET | `/chats/{id}` | 拉历史 | `ChatApi.ets:102` |
-| POST | `/console/chat` | 发消息，SSE 流式返回 | `ChatApi.ets:119` |
-| POST | `/console/chat/stop?chat_id=` | 停止在跑的轮次 | `ChatApi.ets:115` |
-| POST | `/console/upload` | multipart 附件 | `UploadApi.ets:248` |
-| GET | `/approval/list` | 待审批项 | `ApprovalApi.ets:23` |
-| POST | `/approval/approve` / `/approval/deny` | 人点按钮才发 | `ApprovalApi.ets:35,43` |
-| GET | `/files/preview` | 图片/文件预览 | `media/MediaLoader.ets` |
-| GET | `/workspace/commands/available` | `/` 快捷指令补全（`category` 决定面板分组） | `ComposerApi.ets:39` |
-| GET | `/loops`、`/loops/status?chat_id=` | loop 模式与当前状态 | `ComposerApi.ets:60,83` |
-| GET | `/models`、`/models/active?scope=effective` | 模型槽位与生效值（后者带上下文窗口，见 §3.2） | `ComposerApi.ets:91,101` |
-| GET | `/workspace/running-config`、`/settings/upload-limit` | 只读：显示桌面端当前默认、上传上限 | `ComposerApi.ets:117,126` |
-| GET | `/skills` | ＋ 菜单「🧩 技能 (电脑)」点开的面板（按 `enabled` + `channels` 过滤） | `ComposerApi.ets:138` |
-| GET | `/mcp`、`/mcp/tools/{key}` | 只读：电脑端挂了哪些 MCP 客户端、各自工具。**只取五个安全字段**，`url`/`headers`/`env`/`args` 不进 DTO 也不进日志 | `ComposerApi.ets:160,185` |
-
-**只读那几行是刻意的**：`PUT /workspace/running-config` 是整文档替换，
-手机上误点一次就把桌面端配置改了；`POST /mcp/toggle/{key}` 与 `PUT /mcp/tools/{key}`
-同理，是桌面端的全局配置。常量表 `core/Wire.ets:124-126` 记了这件事。
-
-### 1.1 会话写端点的三条脾气
-
-- `PUT /chats/{id}` 声明了 `extra="forbid"`：多一个键就是 422。它又按**字段在不在**来判断
-  "要不要改这一项"，所以 `ChatUpdate` 里没设的那个字段必须**整个缺席**，不能写成 `null`
-  ——显式的 `null group_id` 是 400，不是清空。手机因此一次只发一个字段，且**不声明 `group_id`**
-  （`model/Dtos.ets:86`）：把会话移进分组是电脑端的事。
-- 只有改了 `name` 才会 bump `updated_at`；置顶改动也 bump。而 `archive` 只写 `archived_at`、
-  **不 bump `updated_at`**，所以归档/取消归档之后列表的顺序不该动——手机的排序跟着
-  `updated_at` 走，这一条是它自己撞出来的。**2026-10-14 在真机 + 真实端上量到了同一件事**：
-  归档再取消归档之后 `archived_at` 换了值、`updated_at` 仍停在取消置顶那一次的读数。
-- 跑着的会话 `archive` 返回 409。手机的做法不是去接这个 409，而是**根本不给这一项**：
-  进行中的行长按菜单里没有 `归档` 和 `删除`。
-
-## 2. 鉴权
-
-```
-GET /api/auth/status → { "enabled": true, "has_users": true }
-POST /api/auth/login → { "token": "<bearer>" }
-后续请求头 Authorization: Bearer <token>
-```
-
-`enabled=false` 时客户端**跳过登录直接存空令牌**（`state/AppStore.ets:274-277`）——
-这也是 qp-gate 必须本地应答 `enabled: true` 的原因，否则手机在网关后面根本不会走登录。
-
-状态码语义（`core/Failure.ets`）：401 Unauthorized、403 Forbidden、404 NotFound、
-409 Conflict、423 Locked。**401 不会触发自动重登**，只把错误归成 Unauthorized（`core/Failure.ets:49`）；
-主页据此把横幅换成红色那句「登录已失效，点按重新登录」，点它走的是「退出」那条路，所以修好令牌的
-动作是**人点一次**，不是手机自己重试。这就是 qp-gate 的令牌默认永久不过期的原因。
-
-## 3. 发送请求体
-
-`POST /api/console/chat` 的 `AgentRequest`（`model/Dtos.ets:213-223`，服务端 `extra="allow"`）：
-
-| 字段 | 含义 |
-| --- | --- |
-| `input` | 消息数组，含 text / image / audio / video / file parts |
-| `session_id` | 会话 id |
-| `stream` | 恒 `true` |
-| `reconnect` | `true` = 挂到在途的 run 上并回放缓冲帧 |
-| `request_context.approval_level` | 见下 |
-| `model_slot_override` | 见下 |
-| `user_id` | 可选 |
-
-两个透传字段**省略 = 跟随桌面端自身默认**。审批级别取值
-`STRICT / SMART / AUTO / OFF`（`core/Wire.ets:214-219`），未知值干脆不发这个字段，
-让 agent 的 running-config 级别继续生效。这些偏好服务端不存，手机按会话存在本地
-（`core/Prefs.ets Key.CHAT_PREFS`）。注意：`AUTO`/`OFF` 是**桌面端自己的**工具执行策略档位，
-不代表手机会自动点同意——手机只在人点按钮时发 approve/deny。
-
-### 3.1 技能没有请求体字段
-
-`AgentRequest` 里**没有**"这条消息用哪个技能"的位置：哪几个技能生效是服务端按
-workspace manifest + 渠道算出来的（`runtime/builder.py` 调
-`resolve_effective_skills(workspace_dir, channel)`），不接受客户端点名。手机能做的只有
-把 `/<技能名> <正文>` 当普通文本发出去，由 slash 分发链的**回退**接住
-（`runtime/slash_command_registry.py:48-54` 的 fallback 就是给技能留的，实现在
-`runtime/builtin_commands.py:697`）：名字命中已生效技能才处理，`/名字` 不带正文时返回
-那条技能的简介（不执行任何东西），带正文时把正文交给技能。桌面端自己的 `/skills`
-列表也是这么教用户的（`runtime/commands/control/skills_handler.py:69-74`）。
-
-所以手机上任何"引用技能"的样式最终都得落成 `/名字` 这段文本 —— 换成 `skills:名字`
-之类的显示形式，服务端只会当成一句话。面板每行右边直接把 `/名字` 写出来，就是为了
-不让界面好看的程度决定线上格式。
-
-### 3.2 模型窗口读生效值，打字超长按它折
-
-`/models/active?scope=effective` 回的 `effective_max_input_length` 是**当前 LLM 槽位的
-上下文窗口，单位 token**，由服务端按生效槽位算出来（`providers.py:99-114` 的
-`_active_models_info` → `provider.get_context_size()`，字段声明在 `config.py:210`；
-槽位没定或提供方查不到时这个字段就是 `null`）。手机读它，不自己猜窗口有多大。
+> 结论：手机按 QwenPaw `v2.2.2-beta.4` 的移动端契约实现。所有路径相对 `{server}/api`。服务端保存共享会话、历史和全局配置；手机按当前 Agent 发请求，不把 token 放进 URL。
+
+版本号来自当前 `Wire` / `StreamReducer` 基线。本次只核对代码，没有连接真实服务端确认版本。
+
+## 1. 传输与鉴权
+
+| 项目 | 契约 |
+|---|---|
+| JSON | UTF-8；请求和响应按 DTO 解析 |
+| 鉴权头 | `Authorization: Bearer {token}` |
+| Agent 头 | `X-Agent-Id: {agentId}` |
+| token | 只放请求头，不放 URL、日志或错误正文 |
+| GET 重试 | 仅 offline / timeout 最多重试一次；HTTP 4xx 不自动重试 |
+| SSE | 单独的长连接通道，不套用普通 GET 重试 |
+| 401 | 会话失效，回到登录；不自动重试旧口令 |
+| 403 / 404 / 409 / 423 / 429 | 分别归一化为无权限、不存在、冲突、锁定、限流 |
+
+`POST /auth/login` 发送 `username`、`password`、`expires_in: 0`，申请长期 token。服务端关闭鉴权时，手机保存空 token，不伪造登录态。
+
+## 2. REST 端点
+
+### 2.1 鉴权与会话目录
+
+| 方法 | 路径 | 用途与约束 |
+|---|---|---|
+| GET | `/auth/status` | 读取鉴权状态和当前用户 |
+| POST | `/auth/login` | 登录，申请长期 token |
+| GET | `/agents` | 当前用户可用 Agent |
+| GET | `/chats?include_app_owned=false` | 会话目录；包含归档项，排除 app-owned 项 |
+| POST | `/chats` | 新建会话；发送 `name`、`session_id`，`id` 由服务端返回 |
+| GET | `/chats/{id}` | 拉取完整历史 |
+| PUT | `/chats/{id}` | 改标题或置顶；一次只发一个字段 |
+| POST | `/chats/{id}/archive` | 归档；running 时服务端返回 409 |
+| POST | `/chats/{id}/unarchive` | 取消归档 |
+| DELETE | `/chats/{id}` | 删除服务端目录项；手机同时丢弃本地 store、草稿和主会话指针 |
+
+删除接口是否保留服务端转录，本仓库无法验证。公开文档不承诺“可以找回”或“一定不可找回”。
+
+会话 `PUT` 只接受可选 `name`、`pinned`。省略字段表示不修改，不能把省略写成 `null`；没有 `group_id` 契约。
+
+目录接口的 `status` 是实时运行态。改名、置顶、归档响应里的状态可能滞后，手机合并时保留目录当前状态。运行中的会话不出归档、删除菜单。
+
+### 2.2 消息、停止与附件
+
+| 方法 | 路径 | 用途与约束 |
+|---|---|---|
+| POST | `/console/chat` | 发送 `AgentRequest`，返回 SSE |
+| POST | `/console/chat/stop?chat_id={id}` | 停止运行中的轮次；无请求体 |
+| POST | `/console/upload` | multipart 上传；返回 `url`、`file_name`、`size` |
+| GET | `/files/preview/{path}` | 按服务端存储路径取字节；路径逐段编码 |
+
+上传响应的 `url` 是服务端存储路径，不是手机可访问的 URL。手机后续用 `/files/preview` 取字节，并带当前鉴权头。
+
+### 2.3 审批
+
+| 方法 | 路径 | 用途与约束 |
+|---|---|---|
+| GET | `/approval/list` | 待审批列表 |
+| POST | `/approval/approve` | 人点击批准；只发 exact scope |
+| POST | `/approval/deny` | 人点击拒绝 |
+
+审批请求必须带 `request_id` 和审批项自己的 `root_session_id` 作为 `session_id`。批准只发 `scope: "exact"`，不发送 similar target，也不自动批准。
+
+### 2.4 只读配置
+
+| 方法 | 路径 | 用途与约束 |
+|---|---|---|
+| GET | `/workspace/commands/available` | 快捷指令列表 |
+| GET | `/workspace/running-config` | 只读当前审批级别；不 PUT 整份配置 |
+| GET | `/loops` | loop 目录 |
+| GET | `/loops/status?chat_id={id}` | 当前会话 loop 状态 |
+| GET | `/models` | provider / model 列表 |
+| GET | `/models/active?scope=effective` | 当前生效模型和上下文窗口 |
+| GET | `/settings/upload-limit` | 服务端上传上限；`0` / `null` 表示未设置 |
+| GET | `/skills` | 技能列表 |
+| GET | `/mcp` | MCP 客户端目录 |
+| GET | `/mcp/tools/{key}` | 指定客户端工具列表 |
+
+技能只显示 `enabled` 且 channels 覆盖 `all` 或 `console` 的项；空 channels 也按可用处理。手机通过 `/name` 使用技能，不修改技能开关。
+
+MCP 客户端只读取 `key`、`name`、`description`、`enabled`、`transport`。工具只读取 `name`、`description`、`enabled`。`url`、headers、command、args、env、cwd、input schema 不进 DTO，也不进日志。
+
+## 3. AgentRequest
+
+| 字段 | 发送规则 |
+|---|---|
+| `input` | 用户消息数组；重连时为空数组 |
+| `session_id` | 必填，当前根会话 |
+| `user_id` | 有值时发送 |
+| `stream` | 默认 `true` |
+| `reconnect` | attach 在途运行时为 `true` |
+| `request_context` | 有明确覆盖时发送；省略表示跟随桌面 |
+| `model_slot_override` | 有明确覆盖时发送；省略表示跟随桌面 |
 
-一条**打字**发出去的消息超过 `窗口 ÷ 4` 字（`ChatPage.ets` 的 `LONGTEXT_SHARE`；1 字按
-1 token 保守折算，对中文是悲观读数，混了拉丁字母时富余更大）就不当纯文本发：屏幕上留
-一段**整行收尾**的预览 + 一句说明，全文随这条消息以 `longtext-<时间戳>.txt` 走
-`POST /console/upload` 那份 multipart（`UploadApi` 的内存直传分支，不在沙箱落临时文件）。
-形状与超长引用是同一条路，见 [05](05-architecture.md) 的「引用」一节；这里只说线上事实：
-服务端收到的是一份 `text/plain`，字节数等于原文的 UTF-8 长度。
+内容分片按 MIME 前缀映射：
 
-那个字段读不到时兜底 **8000 字**（`LONGTEXT_FALLBACK`），刻意压低：折早了全文照样到得了，
-只是多一枚附件；撑爆了没量过的窗口是这条消息直接失败。这条也是 `GET` —— 手机**不** `PUT`
-这份配置，`/models/active` 的写入权在桌面端（§1 那条只读规则）。
-
-## 4. SSE 帧语义（最容易踩的地方）
+| 附件 | content part |
+|---|---|
+| 文本 | `type: "text"`，`text` |
+| 图片 | `type: "image"`，`image_url` |
+| 视频 | `type: "video"`，`video_url` |
+| 音频 | `type: "audio"`，`data: {storedPath}` |
+| 文档 | `type: "file"`，`file_url`、`file_name` |
 
-`stream/StreamReducer.ets:1-15` 把两条线上事实定为整个设计的前提：
-
-1. `object=content` 帧的 `delta=true` 是增量，`delta=false` 是**该块的完整文本**。
-   v1 两种都往后追加，于是块结束时整段重复印了一遍。这里每个块按
-   `(msg_id, index)` 存，非 delta 帧**覆盖**。
-2. **没有 `data: [DONE]`**。一轮结束的标志是 `response` 帧报告终态
-   （`RunStatus.completed/failed/cancelled`，`core/Wire.ets:50-61`）；
-   其他任何关闭流的方式都算掉线，`RunController` 必须把"掉线"和"结论"分开。
-
-消息类型词表在 `core/Wire.ets:15-28`：`message`、`reasoning`、
-`plugin_call`/`function_call`/`mcp_tool_call` 及各自的 `*_output`、`progress`、`result`、
-`heartbeat`（心跳帧不渲染，`core/Wire.ets:26-27`）。工具族判定在 `ToolTypes`（:31-43）。
-
-归并器只发事实（Upsert / 状态 / 标志），**不产出任何面向用户的字符串**；
-所有文案由 UI 层从 `l10n/Copy.ets` 组装。
-
-## 5. 轮询
-
-`polling/GlobalPoller.ets:15` 定 `POLL_INTERVAL_MS = 10000`，全 App 一个定时器：
-每 tick 取一次 `/api/chats` + `/api/approval/list`，把快照分发给注册过的 store。
-任何 `ChatStore` 自己发 `/api/chats` 都是 bug。
-
-快照带两支故障信号，分开是因为**处置不同**：`failures`（连续失败次数，≥1 就上屏）说的是连不上，
-下拉或等下一 tick 会自己好；`unauthorized` 说的是这一 tick 被 401 拒了，重试永远不好，所以主页给
-它单独一条红色横幅、点一下落回登录页。被接受的那一 tick 两个字段一起归零，横幅不需要谁去清。
-
-## 6. 断线重连
-
-`stream/RunController.ets:327` 起 2s → 4s → 8s 退避，上限 3 次（`MAX_RECONNECT`，:26）。
-重连时重载历史但把排队中的气泡重新接回（见 [05](05-architecture.md) 规则 4）。
-
-"连接中断，N 秒后自动重连…"是这条循环在转录里留下的一句**承诺**，不是发生过的事实，所以
-它必须随等待一起结束：流重新打开、对端已经不在跑、或放弃重连，三个点之一就把这句撤掉
-（`NoticeTone.RETRYING` + `ChatStore.retireRetrying()`）。其余通知（"已停止"、"生成失败"）
-调性是 ERROR/MUTED，永远留着 —— 历史重建故意保留通知，否则刚告诉过用户的事会被重建吃掉。
-
-## 7. 服务端换了版本怎么办
-
-先跑一遍真连接：登录 → 收发消息 → 工具调用 → 审批 → 上传 → 停止。
-最可能的破坏点在 §4 的帧语义和 §1 的端点改名。契约常量都在 `core/Wire.ets`，
-改名只动一处；`model/Dtos.ets` 的字段名是与服务端对齐的镜像，改它等于改契约。
-
-`tools/qp-gate/selftest.py` 自带桩上游，覆盖网关侧的转发/鉴权/SSE 分帧，
-**不覆盖**上表的业务语义。
-
-## 8. 附件：三条实测出来的契约边界
-
-本节全部来自 2026-10-05 那轮"手机发三个附件、电脑端只看到一坨文字"的排查。
-证据取自本仓库 `src/qwenpaw/**` 的**只读副本**（v2.2.2-beta.4）—— 桌面端不在这个项目
-的维护范围里，所以这里只记事实与对策，不改它一个字节。
-
-### 8.1 自己发的媒体，历史里回不来
-
-`runtime/message_convert.py` 的 `_request_message_metadata` 只在某个分片
-`type == "file"` **且**带 `file_url` 时，才把原始分片写进
-`qwenpaw_original_user_content`。image / video / audio 三条通道都没有这个待遇。
-
-于是：**从手机上传上去的图、视频、语音，重进会话后都不是附件，而是服务端替
-模型改写的那句话**（`用户上传文件，已经下载到 …\media\<name>`）。电脑端自己的
-客户端同样如此 —— 这不是手机独有的缺陷，所以手机不打算把它藏起来，见下文对策的
-"只贴媒体、不改文字"。
-
-范围要划准，2026-10-06 在真实端逐条验过：
-
-- **上传通道**（手机的 `/api/console/upload`，电脑端选文件走同一条）拿回来的是
-  **五个 `text` 分片**：用户自己打的那句、一条 `<system-reminder>…`、两条
-  "用户上传文件，已经下载到 …"、一条 `[Image unavailable: …]`。**零个媒体分片**。
-  本小节的标题说的就是这一路。
-- **例外**：分片里带 base64 `data:` 的图（电脑端把图片直接拖进气泡那一路）会在
-  历史里原样活下来，回成一个 860 KB 的内联 `data:` URI。所以"回不来"不能写成
-  "任何客户端任何附件"，只能写成"走上传通道的附件"。
-
-另一半事实在 `app/chats/utils.py:agentscope_msg_to_message`：用户轮的 metadata 原样
-回传，嵌在 `metadata.metadata` 下。而 `schemas.Message.id` 是
-`Field(default_factory=lambda: uuid4().hex)`，历史装配时从不传 `id=` ——
-**历史行的 `id` 每次请求都重铸**，不能当身份用。`schemas.Message` 是
-`extra="allow"` 且 `metadata: Optional[Dict[str, Any]]`，所以手机可以往
-`input[0].metadata` 里写东西并指望它回来。
-
-同一处还吃掉了 `qwenpaw_original_user_content`：`utils.py:587-602` 读到它会用原始
-分片**替换**改写后的文字，并把这把 key 从回声里摘掉。所以手机侧永远观察不到这个
-字段，不是因为服务端没写，是因为服务端写进来又吃掉了 —— 别把它当契约的一部分。
-
-`qwenpaw_client_message_id` 是服务端的一等 key，不是手机的私有发明：电脑端自己就在
-发它，形状是 **uuid4（长度 36）**；手机用的是 `cm_<ts>_<seq>`，两者不可能撞。服务端
-对它的唯一反应是给这一轮盖 `qwenpaw_turn_state`（`runtime/console_turn_state.py` 的
-`stamp_console_turn`），真实端实测确实把 `{"status":"completed"}` 写回了手机那一轮
-的 metadata 里 —— 无害，且是"我的 id 被服务端认出来了"的直接证据。
-
-**手机侧对策（已落地）：按 `qwenpaw_client_message_id` 回显。**
-
-1. 发一轮带媒体的消息时，手机给自己盖一个 id 到 `input[0].metadata`
-   （`api/ChatApi.bodyOf()`；纯文本轮不盖，请求体和以前逐字节一致）；
-2. 同一轮里，把这枚气泡**当时显示过**的媒体引用记进本机偏好
-   `ChatPreference.sentMedia`（上限 20 条，`state/ChatStore.rememberSentMedia()`）；
-3. 重进会话时，`ChatStore.applySentMedia()` 只认这一行：**带本机的 id** 且
-   **服务端一个媒体都没给**，才把手机那份贴回去。
-
-三条边界让它可以直接躺在桌面上不用回收：服务端给了媒体 → 不贴，不会重复一行；
-电脑端发的轮次 → 没有这个 id → 不认领；哪天桌面端开始回显附件 → 记录不再命中，
-手机自动改口显示服务端的答复。回显只补媒体，**不改那句服务端的话**，所以转录里
-仍然是"用户当时说了什么"的原样。
-
-两句渲染提醒，都在 `model/Parts.displayText()` 这一条漏斗上（历史与流式 Completed
-帧都只经它，`state/ChatStore.ets` 与 `stream/StreamReducer.ets`）：
-
-1. 那句改写里嵌着 `<system-reminder>…</system-reminder>`，是给模型的提示，不是给
-   人看的。桌面端的渲染器把它当未知 HTML 标签丢掉，所以电脑端从来看不见；`Text`
-   组件没有这条规则，会原样贴给用户，所以手机侧剥掉它。
-2. 一条消息可以有多个 `text` 分片（用户自己的话，然后服务端对每个附件的一句话）。
-   直接拼成一串会把两句话焊成第三个词（`…验证R6用户上传文件，…`），所以分片之间
-   用换行分块。
-
-另外，反斜杠**只在 ASCII 标点前**才算 GFM 转义（`ui/chat/Markdown.ets`），否则
-Windows 路径会被啃成 `C:Users…`；桌面端的 react-markdown 就是这么处理的。
-
-**不落地的 patch（只写不发）。** 真正的修法在服务端：把那个判定从"`file` 且带
-`file_url`"放宽到"本轮含任意媒体分片"。形状大致是 ——
-
-```diff
---- a/src/qwenpaw/runtime/message_convert.py
-+++ b/src/qwenpaw/runtime/message_convert.py
-@@ _request_message_metadata
--        if part.get("type") == "file" and part.get("file_url"):
-+        # Any media part is worth restoring, not just `file`: an uploaded image
-+        # is the user's own attachment, and the model-facing sentence is a
-+        # substitute for the model, not for the client that sent it.
-+        if part.get("type") in {"file", "image", "video", "audio"} and any(
-+            part.get(k) for k in ("file_url", "image_url", "video_url", "data")
-+        ):
-             metadata[QWENPAW_USER_CONTENT_KEY] = ...
-```
-
-它**故意不进本仓库的提交**：桌面端维护不在这个项目的职责内，`src/qwenpaw/**` 与
-`tests/**` 一个字节都不改。留在这里是为了下次排查的人不必再从头推一遍，也方便真的
-有人提 PR 时直接引用。
-
-三条被否掉的本机绕路，记下来免得再被想起：
-
-1. **把整段文字也回显成手机当时显示的**：越界。桌面端显示的就是那句改写，手机单独
-   不一样只会让两端对不上，而且用户真正丢的是缩略图，不是那句话。
-2. **为这份记录单开一个清理类别或按钮**：计划里禁止加新按钮；它就是会话偏好的一部分，
-   已经并进"会话偏好"那一类一起清。
-3. **拿历史行的 `id` 当身份**：上面已经证伪，id 每次请求重铸。
-
-### 8.2 MPO 照片：手机传得上去，桌面端不显示
-
-`/api/console/upload` 收 MPO（Pillow 的 `Image.verify()` 放行），但
-`image_freezing.py:23-31,99-124` 的 MIME 白名单里没有 `image/mpo`，模型侧最终拿到
-`[Image unavailable: …]`。手机**不做转码**：不为此引一个图像库，也不在手机上重编码
-用户按下的那张照片。这条边界同样只在服务端能真正解决。
-
-2026-10-06 真机 + 真实端各取了一次证据，两边独立指向同一结论：电脑端那个 agent
-自己报的是"图片可看 ⚠️ 直接内联失败（MPO），转码后可看 —— 管线未修"，而同一张
-MPO 在手机的回显气泡里被 ArkUI 正常解码出来。也就是说**解码能力不是瓶颈，白名单
-才是**。
-
-### 8.3 `file:` 前缀与"裸绝对路径"的分界
-
-预览端点吃的是 `/api/console/upload` 返回的**裸绝对路径**（`C:\…\media\x.jpg`），
-`encodePreviewPath`（`net/ApiClient.ets:55-67`）负责 `\`→`/`、去前导斜杠、丢掉
-`.` 与 `..`、逐段转义。桌面端的工具还会回 `file:///…` 这种引用，它指向的是**电脑
-那个文件系统**，这台手机取不到一个字节。
-
-手机侧只掐 `file:` 前缀（`Parts.reachable()`），其余一律放行 —— 包括那个裸 Windows
-路径。**这条是过滤的红线**：每轮回归都要真发一次附件，确认缩略图照常出来。
-
-被过滤掉的引用：气泡不出图/影/音、顶栏 `📁` 不数它、资产面板不列它的行。但转录里
-那句 `[图片]` 标签**留着** —— 那一轮确实带了个图，抹掉等于改写用户发过的东西。
-`file` 分片同理：取不到的 URL 抹掉，文件名留着。
-
-文件名本身也常常是**整条路径**（电脑端从它自己的文件系统里带出来的 `…\media\patch-notes.md`）。
-只在**显示**上截成最后一段（`Parts.leafOf()`，`model/Parts.ets:115`）；发去预览端点的那个 URL
-一个字符都不动 —— 截错那一刀就是 404。
-
-同一个 `file:///…` 前缀在**工具输出**里是另一回事，那里不掐它。电脑端的发文件工具把
-文件写在 `plugin_call_output` 的 `data.output`（一份序列化成字符串的块列表）里，每条
-`source.url` 都带 `file://` —— 而预览端点吃的恰好就是剥掉 scheme 之后那条裸绝对路径，
-桌面端自己取字节时也是先剥前缀再 GET。于是这一处 `file:` 不是"手机够不到的引用"，
-而是"电脑端刚刚交给你的那份文件"：`Parts.localRef()`（`model/Parts.ets:176`）剥前缀，
-剥完走的就是本节上面那条 `encodePreviewPath`。判定谁是交付很简单：块列表里有带 `source`
-的 `data` 块，而 content part 里没有 —— **`name` 不在判据里，也不能当判据用**：真实历史里
-21 个数据块有 8 个压根没有这个字段（6 个 `url` 型、2 个 `base64` 内联），同时另有 1 个**带名字**
-的内联块，"缺不缺名字"与"字节是内联还是路径"是两件独立的事。工具卡那条路的形状与验证见
-[05](05-architecture.md)「电脑端「发文件」住在工具卡的 output 里」。
+纯文本轮次不加客户端 metadata。带附件的轮次才添加 `metadata.qwenpaw_client_message_id`，用于历史回显关联。
 
+## 4. 长文本
+
+| 情况 | 契约 |
+|---|---|
+| 有生效模型窗口 | 输入上限为 `floor(effective_max_input_length / 4)` 个字符 |
+| 没有窗口或窗口为 0 | 按 `8000` 字符兜底 |
+| 超过输入上限 | 前 600 字符按行截断作预览，全文作为 `text/plain` 附件 |
+| 引用超过 600 字符 | 同样生成预览和全文附件 |
+| 用户输入的超长文本 | 发送前在 `filesDir/longtext` 保留全文 |
+| 引用全文 | 只在内存中保存到发送完成 |
+| 上传 | 长文本从内存直传，不先写临时文件 |
+
+预览可能短于 600 字符：截断后若末尾不是完整行，会退回最后一个换行。全文写入失败不阻止发送，只失去本机恢复副本。
+
+## 5. SSE
+
+流里没有 `data: [DONE]`。结束只能看终态帧或历史。
+
+| object / type | 含义 | 手机处理 |
+|---|---|---|
+| `content` / `text` | 文本块增量或完整覆盖 | 按 `(msg_id,index)` 保存；`delta=true` 追加，`delta=false` 覆盖 |
+| `content` / image、video、audio、file | 媒体分片 | 更新对应媒体 ref |
+| `content` / `data` | 工具参数增量 | 不显示半截 JSON；等 completed message |
+| `message` / reasoning、message | 消息开始或完成 | 完成时重建该消息气泡 |
+| `message` / tool call、tool output | 工具调用和结果 | 完成时生成工具卡 |
+| `response` / completed、failed、cancelled | 终态 | 结束本轮，必要时重拉历史 |
+| `response` / created、in_progress | 非终态 | 继续等待 |
+| `replay_end` | 补帧结束，实时帧仍会跟随 | 不是终态 |
+| `heartbeat` | 保活 | 不显示 |
+| `turn_usage`、`progress`、`result` | 统计或进度 | 不生成气泡 |
+| `rate_limited` / `error` | 服务端裁决或限流 | 不把明确错误当作普通断线反复重连 |
+
+新发送遇到 409 时，说明同一 session 已有其他客户端在生成。手机改为 attach，不重复发送同一条消息。
+
+重连顺序固定：先拉历史；服务端仍显示 running，再用 `input: []`、`reconnect: true` 的 `AgentRequest` attach。断线按 2、4、8 秒退避，最多三次；耗尽后进入 stale，由全局轮询决定恢复还是释放界面。queued 消息在重连中保留。
+
+## 6. 轮询与历史一致性
+
+| 机制 | 契约 |
+|---|---|
+| 周期 | 10 秒 |
+| 每次读取 | 先 `/chats`，再 `/approval/list` |
+| 后台 | `stop()`；已发出的请求可以完成 |
+| 前台 | `resume()` 后立即刷新；运行中的 tick 合并一次 `poke()` |
+| 去重 | JSON 快照相同不通知 |
+| 失败 | 保留最后好快照，同时记录失败和鉴权状态 |
+| 隐藏页 | 解绑页面 view 回调；忙碌 store 仍可接收在途状态 |
+
+历史读取使用单飞 Promise、`historyTicket` 和 `liveRevision`。同一 liveRevision 共享一次请求；发送、流式帧或终态变化会使旧请求失效。
+
+只有 ticket 和 revision 都仍有效的回包可以发布。旧回包和旧错误晚到也不能覆盖流式新状态。历史替换保留 queued、通知和未送达消息。
+
+## 7. 上传与附件
+
+| 项目 | 当前边界 |
+|---|---|
+| 协议 | multipart/form-data，字段名 `file` |
+| 选择数量 | 单次最多 4 个 |
+| 手机内存保护 | 单文件超过 50 MiB 在手机侧拒绝 |
+| 服务端上限 | 以 `/settings/upload-limit` 为准；未设置不等于手机取消保护 |
+| 文件名 | 清理引号、CR、LF 和反斜杠，避免破坏 multipart 头 |
+| 已有 ref | 引用历史媒体时直接复用，不下载后重新上传 |
+| 上传顺序 | 保持选择顺序，和 content parts 一一对应 |
+
+## 8. 历史回显与兼容边界
+
+### 8.1 发出的媒体为什么需要本机回显
+
+当前服务端只在用户轮次含 `file` + `file_url` 时保留附件历史。单独的图片、视频、音频可能被改写成模型可见的一句说明。历史 `id` 也会按请求重新生成，不能作为跨请求身份。
+
+手机的兼容做法：
+
+1. 带附件发送前生成 `qwenpaw_client_message_id`。
+2. 在会话偏好中保存最近的本机媒体回显。
+3. 历史行带相同 cid 且没有任何服务端媒体时，补回本机缩略图和 ref。
+4. 服务端已有媒体时不覆盖；电脑端发出的轮次没有该 cid，不认领。
+
+回显只补媒体，不改写服务端那句话。
+
+历史文本统一剥掉 `<system-reminder>`。一条消息的多个 text 分片用换行连接，不把附件说明焊进用户原句。
+
+### 8.2 工具输出里的文件
+
+工具交付不是普通 `file` content part。文件块序列化在 `plugin_call_output` 的 `data.output` 字符串里。
+
+| 块 | 字段 | 手机处理 |
+|---|---|---|
+| `type: "text"` | `text` | 拼成工具卡说明 |
+| `type: "data"` | `source.type: "url"`、`source.url` | 取服务端路径 |
+| `type: "data"` | `source.type: "base64"`、`source.data`、`media_type` | 本地 `data:` URI |
+| 可选 | `name` | 有名字就用；没有则按来源取叶子名或“内嵌文件” |
+
+`name` 是否存在和字节是路径还是 base64 是两件独立的事。不能靠缺名字判断来源。无效 JSON 或不是数组时，工具卡保留原始文本。
+
+### 8.3 文件路径边界
+
+| 引用 | 处理 |
+|---|---|
+| content part 的 `file:` / `file://` | 不作为手机可取文件 |
+| 工具输出 `source.url` 的 `file://` | 剥掉 scheme，再走预览端点 |
+| 裸服务端存储路径 | 保留；反斜杠转斜杠、去前导斜杠、丢 `.` / `..`、逐段编码 |
+| 显示文件名 | 可以只显示叶子或最后两段 |
+| 实际请求 URL | 不因显示截断而修改 |
+
+内联 base64 不解码即可估算大小。它只用于当前消息展示，不进入服务端媒体缓存、引用列表或清理列表。
+
+### 8.4 MPO 照片
+
+历史真机 + 真实端记录显示：同一张 MPO 在手机回显气泡可解码，但模型侧 MIME 白名单未支持。手机不做转码；该兼容问题仍属于服务端管线。本次未复跑。
+
+## 9. 验证口径
+
+| 标记 | 含义 |
+|---|---|
+| 本次主机验证 | 已核对 `Wire`、DTO、API、SSE、上传、历史和轮询实现，并运行 Local Test；未连接服务端 |
+| 真实端历史 | `docs/08-testing.md` 有真机 + 真实服务端记录；本次未复跑 |
+| mock / 模拟器 | 只证明模拟环境和界面流程；不能证明当前服务端契约 |
+| 未验证 | 当前真实服务端版本；凭据迁移和备份恢复；懒加载媒体 lease/epoch 真机压力；Markdown 真机排版；MPO 当前状态 |
+
+本轮 host-side Local Test 已执行，结果以 `test_result.txt` 为准。它不证明当前真实服务端或真机通过。

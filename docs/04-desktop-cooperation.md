@@ -1,144 +1,142 @@
 # 04 · 与桌面端协同
 
-这一篇是全项目最重要的一篇：手机能不能连上，几乎取决于桌面端**绑在哪个地址**上。
+> 结论：已安装桌面端只监听 `127.0.0.1`，手机不能直连。用 qp-gate 做认证代理，
+> App 保持默认扫描端口 `61700`。不要把安装版桌面端当作固定监听 `8088` 的服务。
 
-## 1. 现状：桌面端默认只听回环
+## 1. 先认清服务与端口
 
-QwenPaw 桌面版由 Tauri 拉起本地 Python 后端，监听地址硬编码 `127.0.0.1`，端口是随机的，
-写在 `~/.qwenpaw/config.json` 的 `last_api.port`。
-也就是说：**同一台机器上的浏览器能访问，局域网里的手机访问不到**。
+| 服务 | 当前行为 | 手机连接方式 |
+| --- | --- | --- |
+| 已安装桌面端 | 只绑定 `127.0.0.1`；优先复用上次端口，不可用时才选新动态端口 | 经 qp-gate |
+| 桌面端 CLI | 缺省绑定 `127.0.0.1:8088`；可用 `--host`、`--port` 改绑 | 回环地址仍须经 qp-gate；直接暴露到局域网需自行保证鉴权 |
+| qp-gate | 默认监听 `0.0.0.0:61700`，自动发现回环上游 | 直接扫描或手工填写网关地址 |
+| mock / stub | 测试替身，常见默认端口 `8088` | 只用于测试，不代表真实桌面端 |
+| `netsh interface portproxy` | 把局域网请求透明转进回环 | 不使用；会绕过桌面端按来源地址做的免登录判断 |
 
-Provider 凭据在 `~/.qwenpaw.secret`，本工程不读它、也不该读它。
+安装版端口记录在桌面端的 `last_api.port`，可能复用，也可能变化；qp-gate 会自动发现，
+不需要把真实端口写进手机地址。桌面端实现 `src/qwenpaw/` 由桌面项目维护，
+不属于本移动项目的修改范围。
 
-## 2. 三条路，只推荐第一条
+## 2. qp-gate 最短路径
 
-| 方案 | 桌面端改动 | 鉴权 | 结论 |
-| --- | --- | --- | --- |
-| `tools/qp-gate` 守门代理 | 无 | 由网关自演 | **推荐** |
-| 桌面端 CLI `--host 0.0.0.0` | 换启动方式 | 取决于桌面端配置 | 谨慎 |
-| `netsh interface portproxy` | 无 | 无 | **不要用** |
+电脑需已运行 QwenPaw 桌面版，并安装 Python 3.9 或更高版本；网关只使用标准库。
+qp-gate 位于桌面端源码树的 `tools/qp-gate/`。在桌面端源码树根目录打开
+Windows PowerShell，启动网关：
 
-### 2.1 qp-gate（推荐）
-
-`tools/qp-gate/qp_gate.py` 是单文件 Python，听 `0.0.0.0:61700`，把请求转到回环后端。
-它的存在理由（`tools/qp-gate/README.md` 有完整推导，这里只说结论）：
-
-后端按**客户端 IP** 免检，`security.allow_no_auth_hosts` 默认包含回环。
-经过代理转发后，后端看到的源地址永远是 `127.0.0.1`——**后端那一层鉴权在这个拓扑里根本不参与**。
-所以"让桌面端开鉴权、代理只做透明转发"是假安全，代理必须自己把鉴权面扛下来：
-`/api/auth/*` 由网关本地应答，其余 `/api/*` 一律要求带令牌才转发。
-
-也正因为如此，**`netsh portproxy` 不能用**：它同样把来源伪装成回环，等于把鉴权一起绕掉。
-
-上手一条命令就够了（Windows，工程根目录下）。`start.bat` 自己找可用的 Python 3，
-参数决定它干什么：
-
-```bat
-tools\qp-gate\start.bat                 :: 启动；gate.json 不存在时先引导设账号口令
-tools\qp-gate\start.bat stop            :: 停掉正在监听的那一个（只停它认得出是自己的进程）
-tools\qp-gate\start.bat config          :: 改配置：账号口令（可跳过）、两个端口、放行网段
-tools\qp-gate\start.bat password        :: 只换手机端登录的用户名与口令
-tools\qp-gate\start.bat show            :: 打印当前生效配置，连每一项的含义一起打
-tools\qp-gate\start.bat discover        :: 只看探测到的上游端口
-tools\qp-gate\start.bat check           :: 跑一遍自检，自带桩上游，不碰真实配置
-tools\qp-gate\start.bat firewall        :: 单独补一次入站放行（弹 UAC）
-tools\qp-gate\start.bat firewall-remove :: 删掉本工具加的防火墙规则（网关停了它还在）
-tools\qp-gate\start.bat help            :: 列出全部命令
+```powershell
+& "tools/qp-gate/start.bat"
 ```
 
-```bat
-python tools\qp-gate\qp_gate.py --init    :: 首启：设账号口令 + 放行防火墙
-python tools\qp-gate\qp_gate.py --edit    :: 日常改配置（= start.bat config）
-python tools\qp-gate\qp_gate.py           :: 启动
-python tools\qp-gate\qp_gate.py --stop    :: 停（只停命令行里带 qp_gate 的那个进程）
-python tools\qp-gate\selftest.py          :: 跑一遍自检，自带桩上游，不碰真实配置
+首次启动会在交互提示中设置网关账号与口令；不要把口令写在命令行里。启动后保持该窗口
+运行。手机登录页扫描默认端口 `61700`，也可以填写
+`http://<电脑局域网地址>:61700`；地址中的电脑部分由使用者替换。
+
+需要检查或维护时，在另一个窗口按需选择一行。命令仍在桌面端源码树根目录执行：
+
+```powershell
+& "tools/qp-gate/start.bat" show
+& "tools/qp-gate/start.bat" discover
+& "tools/qp-gate/start.bat" check
+& "tools/qp-gate/start.bat" password
+& "tools/qp-gate/start.bat" config
+& "tools/qp-gate/start.bat" stop
+& "tools/qp-gate/start.bat" firewall-remove
 ```
 
-`stop` 去系统的连接表里找正在 `LISTENING` 配置端口的那个进程，**只停命令行里带着
-`qp_gate` 的那一个**，杀完回头再看一次连接表才敢说停了；端口上坐着别的服务时它拒绝动手，
-只把那个 PID 和它的命令行打给你看，然后返回失败。**关掉窗口不等于停了进程**——它被脚本
-或后台拉起来时根本没有窗口，这条命令管的就是那一种。停止不作废手机上已签发的令牌，
-也不删防火墙规则。
+引用网关脚本时，App 仓库根目录只用于运行自检：
 
-日常改东西只碰 `start.bat config`：每一项都把当前值当默认，一路回车等于什么都没改，
-完事立刻把生效值打回来。**更高级的字段（令牌有效期、连接上限、限流窗口、监听地址）
-手改 `gate.json`，改完 `start.bat show` 复核。**
-
-**防火墙那条入站规则是永久的**：`--init` / `config` 换端口时加的规则（`name=qp-gate`，
-只放行那**一个**端口）不随网关停止、不随重启消失——**关掉网关窗口（Ctrl+C）也不会删它**。
-不想再让局域网进这台机器时，明确地删掉它：
-
-```bat
-tools\qp-gate\start.bat firewall-remove
+```powershell
+python ../tools/qp-gate/selftest.py
 ```
 
-它按规则名删，而这个名字只有本工具在用，所以一次会带走**这个名下所有端口**的规则
-（换过端口的话，旧端口那条也一起没了）——想留着现在这个口只清历史遗留，就别用它，
-在管理员命令行里按端口删：`netsh advfirewall firewall delete rule name=qp-gate protocol=tcp localport=<旧端口>`。
-加与删都会**回头看规则状态**再报成败（拉起提权进程返回 0 不等于放行成功）。
+`check` 使用自带的桩上游，只验证网关自身，**不能证明真实桌面端已经联通**。
+真实联调要登录网关，并核对桌面端实际会话数据。
 
-`--edit` 与 `--init` 有一条要紧的区别：**改端口配置不会作废已签发的令牌**，而 `--init --force`
-会重新生成 `token_secret`，把手机端全部踢下线重来。所以换口令用 `start.bat password`、
-改配置用 `start.bat config`，**别拿 `--init --force` 当"改配置"用**。这两个入口的口令都只在
-交互提示里输入，不会进命令行、也就不会留在进程列表和 shell 历史里。
+### 安全边界
 
-手机端不用改扫描端口（默认就是 `61700`），扫出来的那台机器就是它，账号口令填 `--init` 里设的。
+| 项目 | 必须知道 |
+| --- | --- |
+| 鉴权 | `/api/auth/*` 由网关本地处理；其余 `/api/*` 必须带 Bearer 令牌才转发 |
+| 令牌 | 默认长期有效；`stop` 不会撤销已签发令牌 |
+| 改配置 | `config` 与 `password` 不轮换 `token_secret`；`--init --force` 会轮换并使旧令牌失效 |
+| 网络范围 | 默认放行来源范围为空，即允许所有能到达网关的请求；应通过 `allow_cidrs` 限制到受信任网段 |
+| 传输 | qp-gate 是 HTTP 服务，不提供 TLS；只应在受信任局域网使用 |
+| Windows 防火墙 | 入站规则会持久保留；停掉网关不等于删规则，不再使用时显式执行 `firewall-remove` |
+| 凭据 | 网关账号、口令和密钥只保存在本机 `gate.json`；公开仓库只提供 `gate.example.json` |
 
-**凭据归属**：`gate.json` 里的账号口令由使用者在本机自己设，仓库不带、也不该带。
-`gate.example.json` 只是字段样例。上游端口自动发现，桌面端重启换端口不用改配置。
+## 3. CLI、mock 与直接暴露
 
-### 2.2 让桌面端直接听 0.0.0.0
+| 场景 | 正确做法 |
+| --- | --- |
+| CLI 只供本机调试 | 使用 `qwenpaw app`；缺省回环端口是 `8088` |
+| mock 已占用 `8088` | 给 CLI 显式指定另一个未占用端口，不能把两者当同一服务 |
+| 必须让手机绕过 qp-gate | 仅在隔离、受信任网络中显式绑定局域网地址，并先确认桌面端鉴权已启用且有用户 |
+| 想验证真实后端 | 使用实际桌面端数据核对；mock/stub 通过不算真实联调通过 |
 
-桌面版（安装版是 PyInstaller 编译包）改源码无效，只能换成 CLI 启动并加 `--host 0.0.0.0`。
-代价要清楚知道：
+在桌面端源码树 PowerShell 中按需选择一条，不要同时运行两个实例：
 
-- `/api/console/*` 这条线**默认无鉴权**，其中包含让 agent 执行命令的能力。绑到 0.0.0.0
-  就是把这个能力交给同网段所有设备。
-- 升级安装版会覆盖任何本地改动，所以这条路不适合长期。
-- 只在你自己信得过的网络里、并且用完就关的前提下考虑。
+```powershell
+qwenpaw app
+qwenpaw app --host 127.0.0.1 --port "<未占用端口>"
+```
 
-需要给外部 agent 做端到端联调时，推荐另起一个隔离实例并显式指定运行时
-（`--runtime-provider openai-env`），不要去改桌面端自身的配置。
+桌面端鉴权取决于其自身配置；未显式启用并注册用户时，CLI 暴露到局域网可能没有登录
+屏障。不要把 `/api/console/*` 当成天然公开接口，也不要使用 portproxy 绕过这一边界。
 
-### 2.3 已安装桌面版 + 不想动它
+## 4. 会话双向同步
 
-就用 2.1。qp-gate 只依赖公开的 HTTP 接口，桌面端升级不影响它。
+手机与电脑操作同一服务端会话目录：
 
-## 3. 会话是双向的
+- App 每 10 秒统一轮询会话和待审批项，进入会话时再追帧；电脑端发起的新一轮会出现在手机上。
+- 手机发送时若该会话已有运行，会以 `reconnect: true` 接入在途任务并回放缓存帧。
+- 断线重连按 2、4、8 秒退避，最多重试 3 次。
 
-手机和桌面端操作同一个 chat 时：
+### 长按会话菜单
 
-- 桌面端发起的新一轮，手机**不需要退出重进**就能看到对端消息。链路是
-  10 秒一次的统一轮询（`polling/GlobalPoller.ets`）+ 进入会话时的追帧
-  （`state/ChatStore.ets:408 catchUpTurn`）。
-- 手机上点发送后如果对方正在跑，本端会 attach 到在途的 run 并回放缓冲帧
-  （请求体里 `reconnect: true`，见 [07](07-server-contract.md)）。
-- 断线重连按 2/4/8 秒退避，最多 3 次（`stream/RunController.ets:26,324`）。
+共有六类操作，但不会同时显示六项；是否显示取决于会话是否归档、是否为主要会话、
+是否正在运行。
 
-手机上长按主页的一行能改名、置顶、归档、删除。这四个是**这个 App 唯一点得到桌面端数据的按钮**，
-值得单独说清：
+| 操作 | 效果 | 显示条件 |
+| --- | --- | --- |
+| 设为主要会话 | 只改变手机的 foreground 指针 | 未归档且不是当前主要会话 |
+| 重命名 | 更新服务端会话目录 | 未归档 |
+| 置顶 / 取消置顶 | 更新服务端置顶状态 | 未归档 |
+| 归档 / 取消归档 | 服务端可逆操作；电脑端归档后手机也识别 | 未归档且非运行中可归档；已归档可取消归档 |
+| 复制会话 ID | 复制当前会话标识 | 所有状态 |
+| 删除会话 | 删除服务端目录项并清理手机本地状态 | 非运行中；已归档也可删除 |
 
-- 它们发的是桌面端本来就有的接口（`PUT /api/chats/{id}`、`POST …/archive|unarchive`、
-  `DELETE /api/chats/{id}`，逐条契约见 [07](07-server-contract.md) §1 与 §1.1），
-  手机上**不留一份平行状态**，所以桌面端升级不需要这边跟着改。
-- 改的是**那一条会话**，不是配置。"手机不写桌面端全局配置"那条边界（[SECURITY.md](../SECURITY.md) §2）
-  仍然成立：运行配置、MCP 开关、技能启用、上传上限全部只读。
-- `删除` 两端同时消失，服务端不提供找回；`归档` 可逆，而且**在电脑端归档的会话手机也认**——
-  列表是同一次 `GET /api/chats` 按 `archived` 分的桶，不是两份数据。
-- 因此这两个按钮**只能由用户本人点**：它动的是他电脑端的会话目录。测试要在真机上跑就先跟人说一声，
-  别拿他真实的会话当试验品。
+**进行中的会话不能归档或删除。删除确认后，会话目录从两端删除；App 无恢复入口，
+服务端转录可能保留。** 删除会话也不会顺手清除手机媒体缓存；缓存在独立的清理页处理。
 
-## 4. 审批：卡片只在手机上由人点
+## 5. 审批与全局配置
 
-桌面端把工具执行挂起后，手机主页/聊天页出现待审批卡片（`ui/chat/ApprovalCard.ets`），
-只有人点了"同意"才会 POST `/api/approval/approve`，批准范围取最小权限。
-"代码里不许留自动批准、测试时必须有人在场"这条为什么是硬约束，写在
-[SECURITY.md](../SECURITY.md) §2；agent 那侧的操作口径在 [11](11-agent-playbook.md)。
+| 能力 | App 的行为 |
+| --- | --- |
+| 待审批项 | 手机展示卡片；同意和拒绝是两个独立的人工点击 |
+| 同意范围 | 只发送 `scope=exact`，不发送 `similar`；超时不自动同意 |
+| 运行配置 | `/api/workspace/running-config` 只读 |
+| 技能与 MCP | `/api/skills`、`/api/mcp` 等界面只读 |
+| 上传上限 | 读取 `/api/settings/upload-limit`，不修改桌面端设置 |
+| 单会话选项 | 模型、审批档位随聊天请求发送，不改写桌面端全局配置 |
 
-## 5. 附件与预览
+App 不写桌面端全局配置，也不读取桌面端的 Provider 密钥文件。
 
-上传走 `POST /api/console/upload`（multipart，逐块，不把大文件聚合进内存）。
-上限从 `GET /api/settings/upload-limit` 读。
-预览走 `/api/files/preview`：普通图片可以带 Authorization 头加载；
-`Video` 组件加不上请求头，这条路径依赖上游自身可访问性——在只走 qp-gate 的拓扑里，
-视频预览可能加载不了，这是已知边界（`tools/qp-gate/README.md` 末尾也记了）。
+## 6. 附件、上传与预览
+
+| 能力 | 当前实现 |
+| --- | --- |
+| 上传 | `POST /api/console/upload`，multipart；客户端单文件上限 50 MiB |
+| 上传内存 | 文件分块读取，但最终 multipart body 会作为一个完整 `ArrayBuffer` 组装 |
+| 图片预览 | 通过带 Bearer 头的请求取字节并解码 |
+| 视频与音频预览 | 先带鉴权取字节并写入 App 沙箱缓存，再交给本地播放器 |
+| 外部直链 | 外部 `http(s)` 地址不走上述鉴权缓存路径 |
+| 令牌 | 放在请求头，不拼进 URL |
+
+上传上限还受桌面端返回值的约束；50 MiB 是客户端保护上限，不表示桌面端一定允许该大小。
+
+## 7. 下一步
+
+- 真机与模拟器网络：[03-run-on-device.md](03-run-on-device.md)
+- 服务端接口契约：[07-server-contract.md](07-server-contract.md)
+- 连接故障排查：[09-troubleshooting.md](09-troubleshooting.md)
+- 安全边界与禁止提交材料：[SECURITY.md](../SECURITY.md)

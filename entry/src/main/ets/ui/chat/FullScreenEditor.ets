@@ -37,6 +37,7 @@ export struct FullScreenEditor {
           .fontColor(AppColor.text)
           .layoutWeight(1)
           .textAlign(TextAlign.Center)
+          .accessibilityLevel('header')
 
         AppButton({
           label: Copy.send,

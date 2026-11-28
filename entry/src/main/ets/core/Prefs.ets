@@ -8,8 +8,11 @@ import { common } from '@kit.AbilityKit';
 import { ChatRef } from '../model/Dtos';
 import { ChatPreference, SentMedia } from '../model/ChatPrefs';
 import { ApprovalLevel } from './Wire';
+import { Failure } from './Failure';
 
 const STORE_NAME: string = 'qwenpaw_store';
+/** Kept in a separate file so the system backup policy can exclude credentials only. */
+const SECRET_STORE_NAME: string = 'qwenpaw_secrets';
 
 class Key {
   static readonly SERVER: string = 'server_url';
@@ -34,12 +37,28 @@ class Key {
 
 export class Prefs {
   private static db?: preferences.Preferences;
+  private static opening?: Promise<preferences.Preferences>;
 
-  private static async open(ctx: common.Context): Promise<preferences.Preferences> {
-    if (Prefs.db === undefined) {
+  private static async load(ctx: common.Context): Promise<preferences.Preferences> {
+    try {
       Prefs.db = await preferences.getPreferences(ctx, STORE_NAME);
+      return Prefs.db;
+    } catch (e) {
+      Prefs.opening = undefined;
+      throw Failure.from(e);
     }
-    return Prefs.db;
+  }
+
+  static async open(ctx: common.Context): Promise<preferences.Preferences> {
+    const ready = Prefs.db;
+    if (ready !== undefined) {
+      return ready;
+    }
+    const opening = Prefs.opening === undefined ? Prefs.load(ctx) : Prefs.opening;
+    Prefs.opening = opening;
+    const db = await opening;
+    Prefs.opening = undefined;
+    return db;
   }
 
   static async read(ctx: common.Context, key: string, fallback: string): Promise<string> {
@@ -57,6 +76,100 @@ export class Prefs {
     const db = await Prefs.open(ctx);
     await db.delete(key);
     await db.flush();
+  }
+}
+
+/**
+ * Credentials never share a file with backup-safe settings. The first open also
+ * moves the three legacy session keys out of qwenpaw_store, so upgrading does not
+ * require a new login. A failed migration is retried on the next open.
+ */
+class SecretPrefs {
+  private static db?: preferences.Preferences;
+  private static opening?: Promise<preferences.Preferences>;
+  private static migration?: Promise<void>;
+
+  static async read(ctx: common.Context, key: string, fallback: string): Promise<string> {
+    const db = await SecretPrefs.open(ctx);
+    return (await db.get(key, fallback)) as string;
+  }
+
+  static async write(ctx: common.Context, key: string, value: string): Promise<void> {
+    const db = await SecretPrefs.open(ctx);
+    await db.put(key, value);
+    await db.flush();
+  }
+
+  static async erase(ctx: common.Context, key: string): Promise<void> {
+    const db = await SecretPrefs.open(ctx);
+    await db.delete(key);
+    await db.flush();
+  }
+
+  private static async load(ctx: common.Context): Promise<preferences.Preferences> {
+    try {
+      SecretPrefs.db = await preferences.getPreferences(ctx, SECRET_STORE_NAME);
+      return SecretPrefs.db;
+    } catch (e) {
+      SecretPrefs.opening = undefined;
+      throw Failure.from(e);
+    }
+  }
+
+  static async open(ctx: common.Context): Promise<preferences.Preferences> {
+    const ready = SecretPrefs.db;
+    if (ready !== undefined) {
+      await SecretPrefs.migrate(ctx);
+      return ready;
+    }
+    const opening = SecretPrefs.opening === undefined
+      ? SecretPrefs.load(ctx) : SecretPrefs.opening;
+    SecretPrefs.opening = opening;
+    const db = await opening;
+    SecretPrefs.opening = undefined;
+    await SecretPrefs.migrate(ctx);
+    return db;
+  }
+
+  private static migrate(ctx: common.Context): Promise<void> {
+    if (SecretPrefs.migration === undefined) {
+      SecretPrefs.migration = SecretPrefs.moveLegacy(ctx).catch((e: Object): Promise<void> => {
+        SecretPrefs.migration = undefined;
+        throw Failure.from(e);
+      });
+    }
+    return SecretPrefs.migration;
+  }
+
+  private static async moveLegacy(ctx: common.Context): Promise<void> {
+    const secrets = SecretPrefs.db;
+    if (secrets === undefined) {
+      return;
+    }
+    const legacy = await Prefs.open(ctx);
+    let secretChanged = false;
+    let legacyChanged = false;
+    for (const key of [Key.TOKEN, Key.PASSWORD, Key.SIGNED_IN]) {
+      const value = (await legacy.get(key, '')) as string;
+      if (value.length === 0) {
+        continue;
+      }
+      const current = (await secrets.get(key, '')) as string;
+      if (current.length === 0) {
+        await secrets.put(key, value);
+        secretChanged = true;
+      }
+      await legacy.delete(key);
+      legacyChanged = true;
+    }
+    // Flush the copy before removing the original. A crash can leave a duplicate,
+    // but it cannot leave the phone with neither copy.
+    if (secretChanged) {
+      await secrets.flush();
+    }
+    if (legacyChanged) {
+      await legacy.flush();
+    }
   }
 }
 
@@ -141,7 +254,7 @@ export class Settings {
   }
 
   static async token(ctx: common.Context): Promise<string> {
-    return Prefs.read(ctx, Key.TOKEN, '');
+    return SecretPrefs.read(ctx, Key.TOKEN, '');
   }
 
   static async username(ctx: common.Context): Promise<string> {
@@ -177,9 +290,8 @@ export class Settings {
   //
   // These keys are what the settings page edits and what the login page signs in
   // with. They belong to the device, not to a session: signing out keeps them,
-  // exactly like the server address. The password sits in the app-private
-  // preferences store next to the bearer token, so it is no more exposed than the
-  // session already was.
+  // exactly like the server address. The password sits in the separate
+  // credential store next to the bearer token, which system backup excludes.
 
   static async servers(ctx: common.Context): Promise<string[]> {
     return toStringList(await Prefs.read(ctx, Key.SERVERS, ''));
@@ -200,7 +312,7 @@ export class Settings {
   }
 
   static async password(ctx: common.Context): Promise<string> {
-    return Prefs.read(ctx, Key.PASSWORD, '');
+    return SecretPrefs.read(ctx, Key.PASSWORD, '');
   }
 
   static async configUsername(ctx: common.Context): Promise<string> {
@@ -218,20 +330,37 @@ export class Settings {
    * two fields, save, and this writes empty over both.
    */
   static async savePassword(ctx: common.Context, value: string): Promise<void> {
-    await Prefs.write(ctx, Key.PASSWORD, value);
+    await SecretPrefs.write(ctx, Key.PASSWORD, value);
   }
 
   /** Everything a session needs; empty token means 'server has no auth'. */
   static async saveSession(ctx: common.Context, serverUrl: string, token: string,
     username: string): Promise<void> {
+    // Close the previous session before changing its server. A crash between
+    // these writes must not restore an old token against the new address.
+    await SecretPrefs.write(ctx, Key.SIGNED_IN, '0');
     await Prefs.write(ctx, Key.SERVER, serverUrl);
-    await Prefs.write(ctx, Key.TOKEN, token);
+    await SecretPrefs.write(ctx, Key.TOKEN, token);
     await Prefs.write(ctx, Key.USERNAME, username);
-    await Prefs.write(ctx, Key.SIGNED_IN, '1');
+    await SecretPrefs.write(ctx, Key.SIGNED_IN, '1');
   }
 
   static async signedIn(ctx: common.Context): Promise<boolean> {
-    return (await Prefs.read(ctx, Key.SIGNED_IN, '')) === '1';
+    return (await SecretPrefs.read(ctx, Key.SIGNED_IN, '')) === '1';
+  }
+
+  /** Called before the system copies files; upgrades must not back up legacy credentials. */
+  static async prepareBackup(ctx: common.Context): Promise<void> {
+    await SecretPrefs.open(ctx);
+  }
+
+  /** An older backup may contain credentials in qwenpaw_store; never adopt them. */
+  static async discardRestoredCredentials(ctx: common.Context): Promise<void> {
+    const legacy = await Prefs.open(ctx);
+    await legacy.delete(Key.TOKEN);
+    await legacy.delete(Key.PASSWORD);
+    await legacy.delete(Key.SIGNED_IN);
+    await legacy.flush();
   }
 
   static async saveAgentId(ctx: common.Context, agentId: string): Promise<void> {
@@ -261,9 +390,11 @@ export class Settings {
 
   /** Sign out keeps the server address and drops credentials and history pointer. */
   static async clearSession(ctx: common.Context): Promise<void> {
-    await Prefs.erase(ctx, Key.TOKEN);
+    // End the session first. If the process dies before the erases finish, the
+    // next launch asks for a login instead of accepting a missing token.
+    await SecretPrefs.erase(ctx, Key.SIGNED_IN);
+    await SecretPrefs.erase(ctx, Key.TOKEN);
     await Prefs.erase(ctx, Key.USERNAME);
-    await Prefs.erase(ctx, Key.SIGNED_IN);
     // Reads go through the scoped key, so the raw pointer has to be cleared too.
     await Settings.clearLastChat(ctx);
     await Prefs.erase(ctx, Key.LAST_CHAT);

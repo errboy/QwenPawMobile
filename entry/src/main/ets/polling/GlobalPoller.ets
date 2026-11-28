@@ -37,8 +37,15 @@ export class GlobalPoller {
   private readonly approvalApi: ApprovalApi;
   private readonly targets: PollTarget[] = [];
   private timer: number = -1;
+  private enabled: boolean = false;
   private running: boolean = false;
+  /** A refresh asked for during a request runs once after that request finishes. */
+  private pokePending: boolean = false;
   private snapshotValue: PollSnapshot = new PollSnapshot();
+  /** Serialized payload plus outage state; equal ticks do not wake every page. */
+  private publishedKey: string = '';
+  /** Sign-out invalidates a request that started against the previous account. */
+  private epoch: number = 0;
 
   constructor(chatApi: ChatApi, approvalApi: ApprovalApi) {
     this.chatApi = chatApi;
@@ -50,8 +57,14 @@ export class GlobalPoller {
   }
 
   register(target: PollTarget): void {
-    if (!this.targets.includes(target)) {
-      this.targets.push(target);
+    if (this.targets.includes(target)) {
+      return;
+    }
+    this.targets.push(target);
+    // A window opened after the last tick still needs the approvals and running
+    // chats from that tick. An equal future snapshot is deliberately not republished.
+    if (this.publishedKey.length > 0) {
+      target.onPoll(this.snapshotValue);
     }
   }
 
@@ -66,6 +79,7 @@ export class GlobalPoller {
 
   /** Start the tick loop; a second call is a no-op, so pages cannot stack timers. */
   start(): void {
+    this.enabled = true;
     if (this.timer >= 0) {
       return;
     }
@@ -74,15 +88,40 @@ export class GlobalPoller {
     }, POLL_INTERVAL_MS);
   }
 
+  /** Forget the previous account's snapshot and invalidate its in-flight reads. */
+  reset(): void {
+    this.epoch += 1;
+    this.running = false;
+    this.snapshotValue = new PollSnapshot();
+    this.publishedKey = '';
+    this.pokePending = false;
+  }
+
+  /** Backgrounding stops new requests; an already-running request may still finish. */
   stop(): void {
+    this.enabled = false;
+    this.pokePending = false;
     if (this.timer >= 0) {
       clearInterval(this.timer);
       this.timer = -1;
     }
   }
 
+  /** Foregrounding restores the loop and refreshes without waiting ten seconds. */
+  resume(): void {
+    this.start();
+    this.poke();
+  }
+
   /** Manual refresh and page-entry: fetch once without waiting for the tick. */
   poke(): void {
+    if (!this.enabled) {
+      return;
+    }
+    if (this.running) {
+      this.pokePending = true;
+      return;
+    }
     this.tick();
   }
 
@@ -91,6 +130,7 @@ export class GlobalPoller {
       return;
     }
     this.running = true;
+    const epoch = this.epoch;
     const next = new PollSnapshot();
     next.failures = this.snapshotValue.failures;
     try {
@@ -98,22 +138,39 @@ export class GlobalPoller {
       next.approvals = await this.approvalApi.list();
       next.failures = 0;
     } catch (e) {
-      const failure = Failure.from(e);
-      // The hint the user gets is a generic "cannot reach the server". A server
-      // that answers 200 with something that is not a list is the opposite case,
-      // and this line is the only place that tells them apart.
-      Log.warn(`轮询失败：${failure.message}`);
-      next.unauthorized = failure.isUnauthorized();
-      // Keep the last good snapshot: a transient blip must not blank the list.
-      next.chats = this.snapshotValue.chats;
-      next.approvals = this.snapshotValue.approvals;
-      next.failures += 1;
+      if (epoch === this.epoch) {
+        const failure = Failure.from(e);
+        // The hint the user gets is a generic "cannot reach the server". A server
+        // that answers 200 with something that is not a list is the opposite case,
+        // and this line is the only place that tells them apart.
+        Log.warn(`轮询失败：${failure.message}`);
+        next.unauthorized = failure.isUnauthorized();
+        // Keep the last good snapshot: a transient blip must not blank the list.
+        next.chats = this.snapshotValue.chats;
+        next.approvals = this.snapshotValue.approvals;
+        next.failures += 1;
+      }
     } finally {
-      this.running = false;
+      if (epoch === this.epoch) {
+        this.running = false;
+      }
     }
-    this.snapshotValue = next;
-    for (const target of this.targets.slice()) {
-      target.onPoll(next);
+    // Sign-out may have happened while either request was in flight. Its result
+    // belongs to the old account and must not reach the newly signed-in pages.
+    if (epoch !== this.epoch) {
+      return;
+    }
+    const key = JSON.stringify(next);
+    if (key !== this.publishedKey) {
+      this.publishedKey = key;
+      this.snapshotValue = next;
+      for (const target of this.targets.slice()) {
+        target.onPoll(next);
+      }
+    }
+    if (this.pokePending && this.enabled) {
+      this.pokePending = false;
+      this.tick();
     }
   }
 }

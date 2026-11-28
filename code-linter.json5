@@ -28,5 +28,24 @@
     "@security/no-unsafe-dsa-key": "error",
     "@security/no-unsafe-dh-key": "error",
     "@security/no-unsafe-3des": "error"
-  }
+  },
+  // These leaf components intentionally own reactive @Prop state, local UI state,
+  // parse caches or media visibility. Replacing them with value-passed builders
+  // would freeze late updates; keep the performance recommendation off only here.
+  "overrides": [
+    {
+      "files": [
+        "entry/src/main/ets/ui/chat/ApprovalCard.ets",
+        "entry/src/main/ets/ui/chat/MarkdownView.ets",
+        "entry/src/main/ets/ui/chat/McpPanel.ets",
+        "entry/src/main/ets/ui/chat/SkillPanel.ets",
+        "entry/src/main/ets/ui/cleanup/CleanupFileRow.ets",
+        "entry/src/main/ets/ui/cleanup/CleanupRow.ets",
+        "entry/src/main/ets/ui/home/SessionRow.ets"
+      ],
+      "rules": {
+        "@performance/avoid-overusing-custom-component-check": "off"
+      }
+    }
+  ]
 }

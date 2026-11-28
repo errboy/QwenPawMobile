@@ -467,6 +467,7 @@ struct CleanupPage {
           .fontSize(AppType.title)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppColor.text)
+          .accessibilityLevel('header')
         Text(Copy.fill(Copy.cleanup_confirm_body, this.summary()))
           .fontSize(AppType.body)
           .fontColor(AppColor.text_secondary)
@@ -515,6 +516,7 @@ struct CleanupPage {
         .onClick((): void => {
           this.closeWatch();
         })
+        .accessibilityText(Copy.a11y_close_preview)
 
       Column({ space: AppSpace.sm }) {
         Row({ space: AppSpace.sm }) {
@@ -524,6 +526,7 @@ struct CleanupPage {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+            .accessibilityLevel('header')
           AppButton({
             label: Copy.assets_close,
             quiet: true,
@@ -540,6 +543,7 @@ struct CleanupPage {
           .objectFit(ImageFit.Contain)
           .width('100%')
           .layoutWeight(1)
+          .accessibilityText(Copy.a11y_video_preview)
       }
       .alignItems(HorizontalAlign.Start)
       .padding(AppSpace.lg)
@@ -569,6 +573,7 @@ struct CleanupPage {
         .onClick((): void => {
           this.closeRead();
         })
+        .accessibilityText(Copy.a11y_close_preview)
 
       Column({ space: AppSpace.sm }) {
         Row({ space: AppSpace.sm }) {
@@ -578,6 +583,7 @@ struct CleanupPage {
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .layoutWeight(1)
+            .accessibilityLevel('header')
           AppButton({
             label: Copy.assets_close,
             quiet: true,
@@ -677,6 +683,7 @@ struct CleanupPage {
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
               .layoutWeight(1)
+              .accessibilityLevel('header')
             AppButton({
               label: Copy.cleanup_go_all,
               quiet: true,

@@ -38,6 +38,8 @@ export struct CleanupRow {
           .height(24)
           .selectedColor(AppColor.accent_action)
           .unselectedColor(AppColor.border_strong)
+          .accessibilityText(Copy.fill(Copy.a11y_cleanup_pick, this.label))
+          .accessibilityDescription(this.on ? Copy.a11y_checked : Copy.a11y_unchecked)
           .onChange((value: boolean): void => {
             this.onPick(value);
           })
@@ -45,6 +47,7 @@ export struct CleanupRow {
         Column()
           .width(24)
           .height(24)
+          .accessibilityLevel('no')
       }
       Column({ space: AppSpace.xxs }) {
         Text(this.label)
@@ -71,6 +74,9 @@ export struct CleanupRow {
           .onClick((): void => {
             this.onToggle();
           })
+          .accessibilityText(this.open
+            ? Copy.fill(Copy.a11y_cleanup_collapse, this.label)
+            : Copy.fill(Copy.a11y_cleanup_expand, this.label))
       }
     }
     .width('100%')

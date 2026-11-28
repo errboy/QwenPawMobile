@@ -60,6 +60,11 @@ class MsgBuf {
   kind: string = BubbleKind.TEXT;
   /** Block index -> accumulated text, so delta=false can replace it. */
   blocks: Map<number, string> = new Map();
+  /** Sorted once when a late block arrives; later joins do not sort again. */
+  orderedIndexes: number[] = [];
+  /** Joined text cache: normal streaming updates only the current tail block. */
+  joinedText: string = '';
+  maxIndex: number = Number.NEGATIVE_INFINITY;
   imageUrl: string = '';
   videoUrl: string = '';
   audioUrl: string = '';
@@ -123,7 +128,7 @@ export class StreamReducer {
       }
       const index = f.index === undefined || f.index === null ? 0 : f.index;
       const buf = this.bufferFor(msgId);
-      buf.blocks.set(index, f.delta === true ? this.textAt(buf, index) + piece : piece);
+      this.writeText(buf, index, piece, f.delta === true);
       out.upserts.push(this.snapshot(msgId, buf, true));
       return;
     }
@@ -203,6 +208,9 @@ export class StreamReducer {
     const audio = Parts.firstAudio(f.content);
     const file = Parts.firstFile(f.content);
     buf.blocks.clear();
+    buf.orderedIndexes = [];
+    buf.joinedText = '';
+    buf.maxIndex = Number.NEGATIVE_INFINITY;
     buf.imageUrl = '';
     buf.videoUrl = '';
     buf.audioUrl = '';
@@ -210,6 +218,9 @@ export class StreamReducer {
     buf.fileName = '';
     if (text.length > 0) {
       buf.blocks.set(0, text);
+      buf.orderedIndexes = [0];
+      buf.joinedText = text;
+      buf.maxIndex = 0;
     }
     if (image.length > 0) {
       buf.imageUrl = image;
@@ -306,16 +317,49 @@ export class StreamReducer {
     return buf;
   }
 
-  private textAt(buf: MsgBuf, index: number): string {
+  /**
+   * Keep the common case O(new text): appending to the highest block only adds a
+   * suffix. A late lower block, or a replacement before the tail, changes the
+   * order and rebuilds the joined string from the block map.
+   */
+  private writeText(buf: MsgBuf, index: number, piece: string, delta: boolean): void {
     const held = buf.blocks.get(index);
-    return held === undefined ? '' : held;
+    const hadBlock = held !== undefined;
+    const previous = hadBlock ? held as string : '';
+    const next = delta ? previous + piece : piece;
+    buf.blocks.set(index, next);
+    if (!hadBlock) {
+      if (buf.blocks.size === 1) {
+        buf.orderedIndexes.push(index);
+        buf.joinedText = next;
+        buf.maxIndex = index;
+        return;
+      }
+      if (index > buf.maxIndex) {
+        buf.orderedIndexes.push(index);
+        buf.joinedText += next;
+        buf.maxIndex = index;
+        return;
+      }
+      let at = 0;
+      while (at < buf.orderedIndexes.length && buf.orderedIndexes[at] < index) {
+        at += 1;
+      }
+      buf.orderedIndexes.splice(at, 0, index);
+    } else if (index === buf.maxIndex) {
+      buf.joinedText = delta
+        ? buf.joinedText + piece
+        : buf.joinedText.substring(0, buf.joinedText.length - previous.length) + piece;
+      return;
+    }
+    buf.joinedText = StreamReducer.joinBlocks(buf);
   }
 
   private snapshot(msgId: string, buf: MsgBuf, streaming: boolean): Upsert {
     const u = new Upsert();
     u.key = msgId;
     u.kind = buf.kind;
-    u.text = StreamReducer.joinBlocks(buf);
+    u.text = buf.joinedText;
     u.imageUrl = buf.imageUrl;
     u.videoUrl = buf.videoUrl;
     u.audioUrl = buf.audioUrl;
@@ -325,18 +369,10 @@ export class StreamReducer {
     return u;
   }
 
-  /** Blocks are numbered by the server; join them in ascending index order. */
+  /** Blocks are numbered by the server; the cached index list is already sorted. */
   private static joinBlocks(buf: MsgBuf): string {
-    if (buf.blocks.size === 0) {
-      return '';
-    }
-    const indexes: number[] = [];
-    buf.blocks.forEach((_text: string, index: number): void => {
-      indexes.push(index);
-    });
-    indexes.sort((a: number, b: number): number => a - b);
     let out = '';
-    for (const i of indexes) {
+    for (const i of buf.orderedIndexes) {
       const piece = buf.blocks.get(i);
       if (piece !== undefined) {
         out += piece;

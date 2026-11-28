@@ -67,8 +67,14 @@ struct Index {
     this.hub().app.detachView(this.pull);
   }
 
+  /** A covered login page does not need session-list updates. */
+  onPageHide(): void {
+    this.hub().app.detachView(this.pull);
+  }
+
   /** Coming back from the settings page: the list and the selection may have moved. */
   onPageShow(): void {
+    this.hub().app.attachView(this.pull);
     const ctx = this.ctx();
     if (ctx === undefined) {
       this.sync();
@@ -159,8 +165,7 @@ struct Index {
   private async goHome(): Promise<void> {
     const hub = this.hub();
     await hub.app.refreshAgents();
-    hub.poller.start();
-    hub.poller.poke();
+    hub.poller.resume();
     this.getUIContext().getRouter().pushUrl({ url: 'pages/HomePage' });
   }
 
@@ -170,11 +175,12 @@ struct Index {
       .fontSize(AppType.body)
       .fontWeight(FontWeight.Bold)
       .fontColor(AppColor.text_secondary)
+      .accessibilityLevel('header')
       .width(AppMeasure.text(this.wBp))
   }
 
   @Builder
-  serverRow(t: LanTarget, fromSaved: boolean) {
+  serverRow(t: LanTarget, fromSaved: boolean, index: number) {
     Row({ space: AppSpace.sm }) {
       // A plain filled box, not Circle().fill(): that overload landed after
       // this project's compatible SDK version.
@@ -183,6 +189,7 @@ struct Index {
         .height(AppSize.status_dot)
         .backgroundColor(t.online ? AppColor.success : AppColor.border_strong)
         .borderRadius(AppRadius.pill)
+        .accessibilityLevel('no')
       Column({ space: AppSpace.xxs }) {
         Text(this.labelOf(t))
           .fontSize(AppType.body)
@@ -211,6 +218,12 @@ struct Index {
     .onClick(() => {
       this.hub().app.pick(t.url);
     })
+    .accessibilityGroup(true)
+    .accessibilityText(Copy.fill2(Copy.a11y_selection,
+      Copy.fillN(Copy.a11y_server_n, index + 1), this.labelOf(t)))
+    .accessibilityDescription(Copy.fill2(Copy.a11y_selection,
+      this.selected === t.url ? Copy.a11y_selected : Copy.a11y_unselected,
+      `${this.rowNote(t, fromSaved)} · ${this.statusOf(t)}`))
   }
 
   private rowNote(t: LanTarget, fromSaved: boolean): string {
@@ -229,6 +242,7 @@ struct Index {
           .fontSize(AppType.display)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppColor.text)
+          .accessibilityLevel('header')
           .margin({ top: AppSpace.huge })
         Text(Copy.login_pick_hint)
           .fontSize(AppType.secondary)
@@ -237,15 +251,15 @@ struct Index {
 
         if (this.savedRows.length > 0) {
           this.sectionTitle(Copy.login_saved_section)
-          ForEach(this.savedRows, (t: LanTarget) => {
-            this.serverRow(t, true)
+          ForEach(this.savedRows, (t: LanTarget, index: number) => {
+            this.serverRow(t, true, index)
           }, (t: LanTarget): string => Index.rowKey(t))
         }
 
         if (this.foundRows.length > 0) {
           this.sectionTitle(Copy.login_found_section)
-          ForEach(this.foundRows, (t: LanTarget) => {
-            this.serverRow(t, false)
+          ForEach(this.foundRows, (t: LanTarget, index: number) => {
+            this.serverRow(t, false, index)
           }, (t: LanTarget): string => Index.rowKey(t))
         }
 

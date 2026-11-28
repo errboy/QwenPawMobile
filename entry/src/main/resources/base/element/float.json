@@ -6,6 +6,7 @@
     { "name": "app_radius_panel", "value": "24vp" },
     { "name": "app_radius_row", "value": "8vp" },
     { "name": "app_radius_pill", "value": "999vp" },
+    { "name": "app_radius_task", "value": "4vp" },
 
     { "name": "app_space_xxs", "value": "2vp" },
     { "name": "app_space_xs", "value": "4vp" },
@@ -31,6 +32,7 @@
     { "name": "app_hit_target", "value": "44vp" },
     { "name": "app_icon_hit", "value": "34vp" },
     { "name": "app_status_dot", "value": "8vp" },
+    { "name": "app_task_box", "value": "14vp" },
     { "name": "app_icon_md", "value": "18vp" },
 
     { "name": "app_input_min_height", "value": "48vp" },

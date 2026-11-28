@@ -67,6 +67,8 @@ export class AppRadius {
   static readonly panel: Resource = $r('app.float.app_radius_panel');
   static readonly row: Resource = $r('app.float.app_radius_row');
   static readonly pill: Resource = $r('app.float.app_radius_pill');
+  /** A task list's box is 14vp across; the 10vp control radius would round it into a dot. */
+  static readonly task: Resource = $r('app.float.app_radius_task');
 }
 
 export class AppSpace {
@@ -110,6 +112,8 @@ export class AppSize {
   static readonly icon_hit: Resource = $r('app.float.app_icon_hit');
   /** Running-state dot next to a chat name. */
   static readonly status_dot: Resource = $r('app.float.app_status_dot');
+  /** A task list's box, drawn in the bubble. Sized to sit on a 15fp line. */
+  static readonly task_box: Resource = $r('app.float.app_task_box');
   static readonly icon_md: Resource = $r('app.float.app_icon_md');
   static readonly input_min: Resource = $r('app.float.app_input_min_height');
   static readonly image_max: Resource = $r('app.float.app_image_max_height');

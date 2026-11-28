@@ -106,6 +106,9 @@ export class RunController {
   /** Bubble key of the send the current stream carries, if it is ours. */
   private pendingKey: string = '';
   private phaseValue: string = RunPhase.IDLE;
+  /** Promise callbacks belong to one run or chat identity, not merely one phase. */
+  private generation: number = 0;
+  private disposed: boolean = false;
   chatId: string = '';
   sessionId: string = '';
   userId: string = '';
@@ -120,6 +123,10 @@ export class RunController {
 
   /** Route params land here before the first history load. */
   bind(chatId: string, sessionId: string, userId: string): void {
+    if (chatId !== this.chatId || sessionId !== this.sessionId || userId !== this.userId) {
+      // A late route binding must not let the previous chat's promises move this one.
+      this.invalidate();
+    }
     this.chatId = chatId;
     this.sessionId = sessionId;
     this.userId = userId;
@@ -140,6 +147,9 @@ export class RunController {
 
   /** Send now, or interrupt the live run and let this send queue behind it. */
   submit(key: string, parts: RequestPart[], cid: string = ''): void {
+    // ChatStore invalidates its in-flight history on this send. Mirror that here:
+    // a false history verdict now means "superseded", not "safe to drain".
+    this.invalidate();
     if (this.phaseValue === RunPhase.IDLE) {
       this.pendingKey = key;
       this.startRun(parts, cid);
@@ -172,17 +182,24 @@ export class RunController {
 
   /** Stop button, and the interrupt half of a send-while-busy. */
   requestStop(): void {
-    if (this.chatId.length === 0) {
+    if (this.disposed || this.chatId.length === 0) {
       return;
     }
+    const generation = this.generation;
     const live = this.session !== undefined && this.session.isAlive();
     this.api.stop(this.chatId).then((): void => {
+      if (!this.isCurrent(generation)) {
+        return;
+      }
       if (!live && this.phaseValue !== RunPhase.IDLE) {
         // No stream to deliver the cancelled frame: probe once instead of waiting
         // for the next poll tick to release the UI.
         this.resync();
       }
     }).catch((e: Object): void => {
+      if (!this.isCurrent(generation)) {
+        return;
+      }
       this.sink.onStopFailed(Failure.from(e).message);
     });
   }
@@ -221,6 +238,8 @@ export class RunController {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.invalidate();
     this.closeStream();
     this.clearTimer();
     this.queue.splice(0, this.queue.length);
@@ -232,6 +251,9 @@ export class RunController {
   }
 
   private open(bodyJson: string, isReconnect: boolean): void {
+    // Both a fresh POST and an attach supersede stop/history callbacks from the
+    // previous stream, even when the new stream happens to be in the same phase.
+    this.invalidate();
     this.closeStream();
     this.clearTimer();
     this.terminalSeen = false;
@@ -259,7 +281,11 @@ export class RunController {
     if (this.localRun || this.phaseValue !== RunPhase.IDLE) {
       return;
     }
+    const generation = this.generation;
     this.sink.resyncFromHistory().catch((e: Object): void => {
+      if (!this.isCurrent(generation)) {
+        return;
+      }
       this.sink.onTransportError(Failure.from(e).message);
     });
   }
@@ -390,7 +416,13 @@ export class RunController {
 
   /** Reload bubbles, then re-attach while the run is still alive. */
   private resync(): void {
+    const generation = this.generation;
     this.sink.resyncFromHistory().then((running: boolean): void => {
+      // Phase alone is not enough: a queued submit leaves us in BACKOFF/STALE but
+      // makes the store's older history read resolve false as superseded.
+      if (!this.isCurrent(generation) || !this.isRetryPhase()) {
+        return;
+      }
       if (running) {
         this.attach();
         return;
@@ -401,6 +433,9 @@ export class RunController {
       this.terminalSeen = true;
       this.finish();
     }).catch((e: Object): void => {
+      if (!this.isCurrent(generation) || !this.isRetryPhase()) {
+        return;
+      }
       this.scheduleReconnect(Failure.from(e).message);
     });
   }
@@ -441,6 +476,18 @@ export class RunController {
     }
     this.phaseValue = phase;
     this.sink.onPhase(phase);
+  }
+
+  private invalidate(): void {
+    this.generation += 1;
+  }
+
+  private isCurrent(generation: number): boolean {
+    return !this.disposed && generation === this.generation;
+  }
+
+  private isRetryPhase(): boolean {
+    return this.phaseValue === RunPhase.BACKOFF || this.phaseValue === RunPhase.STALE;
   }
 
   private closeStream(): void {

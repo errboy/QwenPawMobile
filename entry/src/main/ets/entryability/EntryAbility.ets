@@ -43,8 +43,13 @@ export default class EntryAbility extends UIAbility {
     });
   }
 
+  onBackground(): void {
+    // No periodic network work while the app is behind another app or the lock screen.
+    StoreHub.shared().poller.stop();
+  }
+
   onForeground(): void {
-    // Coming back to the app should not wait for the next tick.
-    StoreHub.shared().poller.poke();
+    // Restore the loop and refresh now instead of waiting for the next ten-second tick.
+    StoreHub.shared().resumePolling();
   }
 }

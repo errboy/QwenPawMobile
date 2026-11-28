@@ -17,6 +17,7 @@
  * has to be short still says which container those bytes are.
  */
 import { AppColor, AppSpace, AppType } from '../../theme/Theme';
+import { Copy } from '../../l10n/Copy';
 
 /** The tick of a copy is a step below the tick of its category, in size and in ink. */
 const TICK = 18;
@@ -31,6 +32,13 @@ export struct CleanupFileRow {
   onPick: (on: boolean) => void = (): void => {};
   onOpen: () => void = (): void => {};
 
+  private openLabel(): string {
+    if (this.cue === Copy.chat_audio_playing) {
+      return Copy.a11y_stop_audio;
+    }
+    return Copy.fill(Copy.a11y_open_asset, this.name);
+  }
+
   build() {
     Row({ space: AppSpace.xs }) {
       Checkbox()
@@ -39,6 +47,8 @@ export struct CleanupFileRow {
         .height(TICK)
         .selectedColor(AppColor.accent_action)
         .unselectedColor(AppColor.border_strong)
+        .accessibilityText(Copy.fill(Copy.a11y_cleanup_file_pick, this.name))
+        .accessibilityDescription(this.on ? Copy.a11y_checked : Copy.a11y_unchecked)
         .onChange((value: boolean): void => {
           this.onPick(value);
         })
@@ -63,6 +73,10 @@ export struct CleanupFileRow {
             this.onOpen();
           }
         })
+        .accessibilityGroup(this.cue.length > 0)
+        .accessibilityText(this.cue.length > 0 ? this.openLabel() : '')
+        .accessibilityDescription(this.cue === Copy.chat_audio_playing
+          ? Copy.fill(Copy.a11y_asset_target, this.name) : '')
         Text(this.detail)
           .fontSize(AppType.caption)
           .fontColor(AppColor.text_quaternary)

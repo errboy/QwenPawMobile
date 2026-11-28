@@ -83,6 +83,49 @@ class ChatRow {
   items: UiMessage[] = [];
 }
 
+/** API 20 data source: structural edits reload; token deltas need no list reload. */
+class ChatRowSource implements IDataSource {
+  private rows: ChatRow[] = [];
+  private listeners: DataChangeListener[] = [];
+
+  totalCount(): number {
+    return this.rows.length;
+  }
+
+  getData(index: number): ChatRow {
+    return this.rows[index];
+  }
+
+  registerDataChangeListener(listener: DataChangeListener): void {
+    if (this.listeners.indexOf(listener) < 0) {
+      this.listeners.push(listener);
+    }
+  }
+
+  unregisterDataChangeListener(listener: DataChangeListener): void {
+    const at = this.listeners.indexOf(listener);
+    if (at >= 0) {
+      this.listeners.splice(at, 1);
+    }
+  }
+
+  reload(rows: ChatRow[]): void {
+    this.rows = rows;
+    for (const listener of this.listeners.slice()) {
+      listener.onDataReloaded();
+    }
+  }
+
+  indexOf(key: string): number {
+    for (let i = 0; i < this.rows.length; i++) {
+      if (this.rows[i].key === key) {
+        return i;
+      }
+    }
+    return -1;
+  }
+}
+
 @Entry
 @Component
 struct ChatPage {
@@ -111,7 +154,7 @@ struct ChatPage {
   @State assetRows: AssetRow[] = [];
   @State assetsStatus: string = '';
   /** One save or forward at a time: a second tap stacks a second system dialog. */
-  private assetsBusy: boolean = false;
+  @State assetsBusy: boolean = false;
   /** Shown on the header entry; recounting it is cheap, stat-ing every file is not. */
   @State assetCount: number = 0;
   /**
@@ -119,6 +162,9 @@ struct ChatPage {
    * history resync that replaces the bubble it came from.
    */
   @State zoom: MediaValue = new MediaValue();
+  /** The viewer owns a PixelMap lease even after its source bubble leaves the list. */
+  private zoomRef: string = '';
+  private zoomTicket: number = 0;
   @State generating: boolean = false;
   @State nowSec: number = 0;
   @State commands: SlashCommand[] = [];
@@ -170,6 +216,11 @@ struct ChatPage {
   private lastCount: number = 0;
   private lastTailLength: number = 0;
   private lastMediaRev: number = 0;
+  /** Row grouping is structural; streamed text mutates the cached rows in place. */
+  private rowCache: ChatRow[] = [];
+  private rowCacheRev: number = -1;
+  private rowCacheStore: ChatStore | undefined = undefined;
+  private rowSource: ChatRowSource = new ChatRowSource();
   /** The server's registry, before the loop catalog is folded into it. */
   private registry: SlashCommand[] = [];
   /** An empty catalog is a fetched answer only once the call came back; before that
@@ -211,7 +262,6 @@ struct ChatPage {
       this.sync();
     };
     store.attachView(this.pull);
-    this.hub().poller.register(store);
     this.sync();
     this.loadPrefs(store);
     this.loadCommands();
@@ -479,8 +529,9 @@ struct ChatPage {
   }
 
   private loopTitle(): string {
+    const selected = this.loopId;
     for (const m of this.loopModes) {
-      if (Parts.str(m.id) === this.loopId) {
+      if (Parts.str(m.id) === selected) {
         return LoopModes.displayName(m);
       }
     }
@@ -553,12 +604,13 @@ struct ChatPage {
     none.label = Copy.chat_loop_none;
     none.selected = this.loopId.length === 0;
     choices.push(none);
+    const selected = this.loopId;
     for (const m of this.loopModes) {
       const choice = new Choice();
       choice.id = Parts.str(m.id);
       choice.label = LoopModes.displayName(m);
       choice.hint = LoopModes.command(Parts.str(m.slash_command));
-      choice.selected = choice.id === this.loopId;
+      choice.selected = choice.id === selected;
       choices.push(choice);
     }
     const spec = new SelectorSpec();
@@ -577,13 +629,15 @@ struct ChatPage {
     follow.label = Copy.chat_model_follow;
     follow.selected = this.modelProvider.length === 0;
     choices.push(follow);
+    const providerId = this.modelProvider;
+    const modelId = this.modelId;
     for (let i = 0; i < this.models.length; i++) {
       const option = this.models[i];
       const choice = new Choice();
       choice.id = String(i);
       choice.label = option.modelName;
       choice.hint = option.providerName;
-      choice.selected = option.providerId === this.modelProvider && option.modelId === this.modelId;
+      choice.selected = option.providerId === providerId && option.modelId === modelId;
       choices.push(choice);
     }
     const spec = new SelectorSpec();
@@ -644,13 +698,14 @@ struct ChatPage {
     follow.hint = ChatPage.levelName(this.serverApproval);
     follow.selected = this.approvalLevel.length === 0;
     choices.push(follow);
+    const selected = this.approvalLevel;
     for (const level of ApprovalLevel.ALL) {
       const choice = new Choice();
       choice.id = level;
       choice.label = ChatPage.levelName(level);
       // The hint is the wire value, so a tap shows exactly what the message carries.
       choice.hint = level;
-      choice.selected = level === this.approvalLevel;
+      choice.selected = level === selected;
       choices.push(choice);
     }
     const spec = new SelectorSpec();
@@ -732,6 +787,30 @@ struct ChatPage {
   onPageHide(): void {
     this.flushDraft(this.inputText);
     this.stopAudio();
+    const store = this.store;
+    if (store !== undefined) {
+      store.detachView(this.pull);
+    }
+  }
+
+  onPageShow(): void {
+    let store = this.store;
+    if (store === undefined || store.isDisposed()) {
+      // A covered page can outlive the idle store the hub evicted. Reopen the
+      // transcript instead of attaching the page to a disposed controller.
+      store = this.hub().chatStoreFor(this.ref);
+      this.store = store;
+      this.rowCache = [];
+      this.rowCacheRev = -1;
+      this.rowCacheStore = undefined;
+      this.rowSource.reload([]);
+      this.loadPrefs(store);
+      this.loadLoops(store);
+    }
+    store.attachView(this.pull);
+    this.sync();
+    store.resumeCatchUp(true);
+    this.hub().poller.poke();
   }
 
   private stopAudio(): void {
@@ -753,9 +832,10 @@ struct ChatPage {
     }
     // Nor a voice note that outlived the window it came from.
     store.stopAudio();
-    // The store itself stays in the hub: a run started here must survive the pop.
-    this.hub().poller.unregister(store);
+    this.closeZoom();
+    // The store stays in the hub while its run is live; only a quiet old window is evicted.
     store.detachView(this.pull);
+    this.hub().releaseChatStore();
   }
 
   private sync(): void {
@@ -764,6 +844,7 @@ struct ChatPage {
       return;
     }
     this.items = store.items;
+    this.refreshRows();
     this.approvals = store.approvals;
     this.bgRunning = store.bgRunning;
     this.loadingHistory = store.loading;
@@ -788,12 +869,12 @@ struct ChatPage {
     const count = this.items.length;
     const tail = count > 0 ? this.items[count - 1].text.length : 0;
     const settled = mediaRev !== this.lastMediaRev;
-    // The badge is read off the bubbles, so it is recounted on every flush. The
-    // guard below only decides whether to scroll: a history resync can swap the
-    // transcript one bubble for another, dropping every media reference while
-    // leaving both the count and the tail's length untouched, and a badge that
-    // keeps advertising assets the panel can no longer list is worse than none.
-    this.assetCount = this.countAssets();
+    // The store recounts only when references or row membership change, not on
+    // every streamed token. The scroll guard still uses the tail and media decode.
+    const store = this.store;
+    if (store !== undefined) {
+      this.assetCount = store.assetCount;
+    }
     if (count === this.lastCount && tail === this.lastTailLength && !settled) {
       return;
     }
@@ -1150,23 +1231,6 @@ struct ChatPage {
   }
 
   /**
-   * How many distinct assets this chat has carried. No file access here: the header
-   * re-reads it whenever the transcript moves, which during a stream is every frame.
-   */
-  private countAssets(): number {
-    const seen: Set<string> = new Set();
-    for (const m of this.items) {
-      for (const kind of ASSET_KINDS) {
-        const ref = ChatPage.refOf(m, kind);
-        if (ref.length > 0 && !ref.startsWith('data:')) {
-          seen.add(`${kind}_${ref}`);
-        }
-      }
-    }
-    return seen.size;
-  }
-
-  /**
    * Every file this chat has carried, read off the bubbles already on screen. The
    * transcript is the server's, so the list needs no endpoint of its own and cannot
    * disagree with what the window shows.
@@ -1224,9 +1288,17 @@ struct ChatPage {
     // A located card is a place the reader chose: a stream still yanking the list
     // would take them back over their own jump one flush later.
     this.tailPaused = row.index < this.items.length - 1;
+    this.refreshRows();
+    const rowIndex = this.rowSource.indexOf(row.msgKey);
+    if (rowIndex < 0) {
+      return;
+    }
     // The list has to lay out the panel's absence before an index means anything.
     setTimeout((): void => {
-      this.scroller.scrollToIndex(row.index, true);
+      if (this.assetsOpen) {
+        return;
+      }
+      this.scroller.scrollToIndex(rowIndex, true);
     }, AppMotion.state);
   }
 
@@ -1279,8 +1351,18 @@ struct ChatPage {
    */
   private openAsset(row: AssetRow): void {
     if (row.kind === QuoteKind.IMAGE) {
-      this.hub().media.load(row.ref).then((value: MediaValue): void => {
+      this.closeZoom();
+      const ticket = this.zoomTicket;
+      const ref = row.ref;
+      this.zoomRef = ref;
+      this.hub().media.retain(ref);
+      this.hub().media.load(ref).then((value: MediaValue): void => {
+        // Closing the viewer or opening another image releases this pending lease.
+        if (ticket !== this.zoomTicket) {
+          return;
+        }
         if (value.failed || value.isEmpty()) {
+          this.releaseZoomRef();
           this.assetsStatus = Copy.fill(Copy.assets_fetch_failed, row.name);
           return;
         }
@@ -1374,9 +1456,12 @@ struct ChatPage {
   private openZoom(key: string): void {
     const m = this.itemAt(key);
     const value = m === undefined ? undefined : m.image;
-    if (value === undefined || value.failed || value.isEmpty()) {
+    if (value === undefined || value.failed || value.isEmpty() || m === undefined) {
       return;
     }
+    this.closeZoom();
+    this.zoomRef = m.imageRef;
+    this.hub().media.retain(this.zoomRef);
     this.zoom = value;
   }
 
@@ -1389,7 +1474,17 @@ struct ChatPage {
   }
 
   private closeZoom(): void {
+    this.zoomTicket += 1;
+    this.releaseZoomRef();
     this.zoom = new MediaValue();
+  }
+
+  private releaseZoomRef(): void {
+    const ref = this.zoomRef;
+    this.zoomRef = '';
+    if (ref.length > 0) {
+      this.hub().media.release(ref);
+    }
   }
 
   private toggleAudio(key: string): void {
@@ -1457,6 +1552,7 @@ struct ChatPage {
           .fontSize(AppType.body)
           .fontColor(AppColor.accent_text)
           .padding({ top: AppSpace.sm, bottom: AppSpace.sm })
+          .accessibilityText(Copy.a11y_back)
           .onClick(() => {
             this.goBack();
           })
@@ -1464,6 +1560,7 @@ struct ChatPage {
           .fontSize(AppType.subtitle)
           .fontWeight(FontWeight.Bold)
           .fontColor(AppColor.text)
+          .accessibilityLevel('header')
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
           .layoutWeight(1)
@@ -1474,6 +1571,7 @@ struct ChatPage {
             .backgroundColor(AppColor.accent_faint)
             .borderRadius(AppRadius.pill)
             .padding({ left: AppSpace.sm, right: AppSpace.sm, top: AppSpace.xxs, bottom: AppSpace.xxs })
+            .accessibilityText(Copy.fillN(Copy.a11y_assets_open, this.assetCount))
             .onClick((): void => {
               this.openAssets();
             })
@@ -1482,6 +1580,7 @@ struct ChatPage {
           Text(Copy.chat_generating)
             .fontSize(AppType.caption)
             .fontColor(AppColor.success)
+            .accessibilityText(Copy.a11y_generating)
         }
       }
       .width('100%')
@@ -1501,6 +1600,10 @@ struct ChatPage {
         .onClick(() => {
           this.bgPanelOpen = !this.bgPanelOpen;
         })
+        .accessibilityGroup(true)
+        .accessibilityText(Copy.fillN(
+          this.bgPanelOpen ? Copy.a11y_background_collapse : Copy.a11y_background_expand,
+          this.bgRunning.length))
 
         if (this.bgPanelOpen) {
           // Wrapping, not one Row: a long title takes the whole row and the next
@@ -1517,6 +1620,7 @@ struct ChatPage {
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .constraintSize({ maxWidth: '100%' })
                 .margin({ right: AppSpace.xs, bottom: AppSpace.xxs })
+                .accessibilityText(Copy.fill(Copy.a11y_open_background_session, chat.name))
                 .onClick(() => {
                   this.openAnother(chat);
                 })
@@ -1555,7 +1659,20 @@ struct ChatPage {
    * plain row it has always had. A card that carries a file is never folded, and
    * so breaks the run it sits in.
    */
-  private rows(): ChatRow[] {
+  private refreshRows(): void {
+    const store = this.store;
+    if (store === undefined) {
+      return;
+    }
+    if (this.rowCacheStore !== store || this.rowCacheRev !== store.structureRev) {
+      this.rowCacheStore = store;
+      this.rowCacheRev = store.structureRev;
+      this.rowCache = this.buildRows();
+      this.rowSource.reload(this.rowCache);
+    }
+  }
+
+  private buildRows(): ChatRow[] {
     const rows: ChatRow[] = [];
     let i = 0;
     while (i < this.items.length) {
@@ -1638,6 +1755,10 @@ struct ChatPage {
     .padding(AppSpace.sm)
     .borderRadius(AppRadius.card)
     .constraintSize({ maxWidth: AppWidth.tool_max })
+    .accessibilityGroup(true)
+    .accessibilityText(Copy.fillN(
+      this.toolRunOpen(row.key) ? Copy.a11y_tool_run_collapse : Copy.a11y_tool_run_expand,
+      row.items.length))
   }
 
   @Builder
@@ -1648,6 +1769,13 @@ struct ChatPage {
       }
       Bubble({
         item: item,
+        onVisible: (key: string, visible: boolean): void => {
+          const store = this.store;
+          if (store !== undefined) {
+            store.setImageVisible(key, visible);
+            store.setVideoVisible(key, visible);
+          }
+        },
         onRecall: (key: string): void => {
           this.recall(key);
         },
@@ -1700,6 +1828,8 @@ struct ChatPage {
     .onClick(() => {
       this.closeZoom();
     })
+    .accessibilityGroup(true)
+    .accessibilityText(Copy.a11y_close_preview)
   }
 
   build() {
@@ -1725,6 +1855,7 @@ struct ChatPage {
         rows: this.assetRows,
         bp: this.wBp,
         status: this.assetsStatus,
+        busy: this.assetsBusy,
         onClose: (): void => {
           this.assetsOpen = false;
         },
@@ -1788,15 +1919,17 @@ struct ChatPage {
             // The key carries the member count: a tool run grows in place while
             // its first row keeps its key, and ArkUI reuses the old subtree
             // without re-running the item generator for a repeated key.
-            ForEach(this.rows(), (row: ChatRow) => {
+            LazyForEach(this.rowSource, (row: ChatRow, _index: number) => {
               ListItem() {
                 this.toolRow(row)
               }
               .margin({ bottom: AppSpace.xs })
-            }, (row: ChatRow): string => row.key + '#' + row.items.length)
+            }, (row: ChatRow, _index: number): string => row.key + '#' + row.items.length)
           }
           .width('100%')
           .height('100%')
+          // Keep a few off-screen rows ready for fast flings without rebuilding history.
+          .cachedCount(3)
           .scrollBar(BarState.Off)
           .edgeEffect(EdgeEffect.Spring)
           .onAppear((): void => {
@@ -1830,6 +1963,7 @@ struct ChatPage {
           if (this.tailPaused) {
             AppButton({
               label: Copy.chat_jump_latest,
+              a11yLabel: Copy.a11y_jump_latest,
               quiet: true,
               onTap: (): void => {
                 this.tailPaused = false;
@@ -1852,13 +1986,14 @@ struct ChatPage {
           }
         })
         .width(AppMeasure.text(this.wBp))
-      }, (approval: ApprovalInfo): string => `${approval.request_id}_${this.nowSec}`)
+      }, (approval: ApprovalInfo): string => approval.request_id)
 
       if (this.recording) {
         Row({ space: AppSpace.sm }) {
           Text('●')
             .fontSize(AppType.body)
             .fontColor(AppColor.warning_text)
+            .accessibilityLevel('no')
           Text(Copy.fill(Copy.chat_recording, this.recordClock()))
             .fontSize(AppType.caption)
             .fontColor(AppColor.text_secondary)
@@ -1956,6 +2091,7 @@ struct ChatPage {
           Text(Copy.notice_uploading)
             .fontSize(AppType.caption)
             .fontColor(AppColor.text_tertiary)
+            .accessibilityText(Copy.a11y_uploading)
         }
         .width(AppMeasure.text(this.wBp))
       }

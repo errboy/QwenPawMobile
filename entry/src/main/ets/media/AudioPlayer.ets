@@ -26,6 +26,8 @@ export class AudioPlayer {
   private onEnd: (key: string) => void = (): void => {};
   /** why a take never became sound, for the notice the page shows. */
   private onFail: (message: string) => void = (): void => {};
+  /** Invalidates pending creation and callbacks from every ended take. */
+  private generation: number = 0;
 
   current(): string {
     return this.key;
@@ -35,39 +37,61 @@ export class AudioPlayer {
   async play(key: string, source: string, onEnd: (key: string) => void,
     onFail: (message: string) => void): Promise<void> {
     // Replacing a live take has to notify its own bubble, not just the new one.
+    const generation = this.generation + 1;
     this.end();
+    if (generation !== this.generation) {
+      // The previous onEnd callback may have started another take synchronously.
+      return;
+    }
     this.key = key;
     this.onEnd = onEnd;
     this.onFail = onFail;
     let file: fs.File | undefined = undefined;
     let url = source;
     let player: media.AVPlayer | undefined = undefined;
+    let installed = false;
     try {
       if (source.startsWith('/')) {
         file = fs.openSync(source, fs.OpenMode.READ_ONLY);
         url = `fd://${file.fd}`;
       }
-      player = await media.createAVPlayer();
+      const created = await media.createAVPlayer();
+      player = created;
+      if (generation !== this.generation) {
+        // A newer take or stop() won while the native player was being created.
+        if (file !== undefined) {
+          AudioPlayer.close(file);
+        }
+        await AudioPlayer.release(created);
+        return;
+      }
       this.file = file;
-      this.player = player;
+      this.player = created;
+      installed = true;
       // Both handlers go in before the resource: a failure inside the handshake has
       // no other route to us, and a stuck 'prepared' would leave the bubble marked.
-      player.on('stateChange', (state: media.AVPlayerState): void => {
-        this.onState(state);
+      created.on('stateChange', (state: media.AVPlayerState): void => {
+        this.onState(state, generation, created);
       });
-      player.on('error', (err: BusinessError): void => {
-        this.fail(AudioPlayer.reason(err));
+      created.on('error', (err: BusinessError): void => {
+        this.fail(generation, created, AudioPlayer.reason(err));
       });
-      player.url = url;
+      created.url = url;
     } catch (e) {
       const message = AudioPlayer.reason(e as BusinessError);
-      if (file !== undefined) {
-        AudioPlayer.close(file);
+      if (!installed) {
+        if (file !== undefined) {
+          AudioPlayer.close(file);
+        }
+        if (player !== undefined) {
+          await AudioPlayer.release(player);
+        }
+        if (this.isCurrent(generation, player)) {
+          this.fail(generation, player, message);
+        }
+        return;
       }
-      if (player !== undefined) {
-        await AudioPlayer.release(player);
-      }
-      this.report(message);
+      this.fail(generation, player, message);
     }
   }
 
@@ -76,20 +100,19 @@ export class AudioPlayer {
     this.end();
   }
 
-  private onState(state: string): void {
-    const player = this.player;
-    if (player === undefined) {
+  private onState(state: string, generation: number, player: media.AVPlayer): void {
+    if (!this.isCurrent(generation, player)) {
       return;
     }
     if (state === 'initialized') {
       player.prepare().catch((e: Object): void => {
-        this.fail(AudioPlayer.reason(e as BusinessError));
+        this.fail(generation, player, AudioPlayer.reason(e as BusinessError));
       });
       return;
     }
     if (state === 'prepared') {
       player.play().catch((e: Object): void => {
-        this.fail(AudioPlayer.reason(e as BusinessError));
+        this.fail(generation, player, AudioPlayer.reason(e as BusinessError));
       });
       return;
     }
@@ -103,10 +126,19 @@ export class AudioPlayer {
    * theirs, then tear it down. end() clears the callbacks, so the report goes out
    * first and the bubble still loses its mark through the same call.
    */
-  private fail(message: string): void {
+  private fail(generation: number, player: media.AVPlayer | undefined, message: string): void {
+    if (!this.isCurrent(generation, player)) {
+      return;
+    }
     Log.warn(`audio failed: ${message}`);
     this.report(message);
-    this.end();
+    if (this.isCurrent(generation, player)) {
+      this.end();
+    }
+  }
+
+  private isCurrent(generation: number, player: media.AVPlayer | undefined): boolean {
+    return generation === this.generation && this.player === player;
   }
 
   private report(message: string): void {
@@ -120,6 +152,7 @@ export class AudioPlayer {
    * event that arrives while the player is closing cannot fire the callback twice.
    */
   private end(): void {
+    this.generation += 1;
     const key = this.key;
     const onEnd = this.onEnd;
     this.key = '';

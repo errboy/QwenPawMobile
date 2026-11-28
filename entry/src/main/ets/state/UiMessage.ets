@@ -46,11 +46,14 @@ export class UiMessage {
   imageRef: string = '';
   /** Resolved through MediaLoader; undefined until it lands. */
   image?: MediaValue;
-  imageRequested: boolean = false;
+  imageLoading: boolean = false;
+  /** Invalidates a decode that finishes after the bubble hides or its ref changes. */
+  imageTicket: number = 0;
   videoRef: string = '';
   /** Resolved to a sandbox file:// URI (or a direct URL) once the bytes land. */
   video?: MediaValue;
-  videoRequested: boolean = false;
+  videoLoading: boolean = false;
+  videoTicket: number = 0;
   audioRef: string = '';
   /** This clip holds the speaker. Only one bubble can, app-wide. */
   audioPlaying: boolean = false;

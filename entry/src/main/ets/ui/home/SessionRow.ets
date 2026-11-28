@@ -23,6 +23,14 @@ export struct ForegroundCard {
     return this.chat.status === ChatStatus.RUNNING;
   }
 
+  private openLabel(): string {
+    const open = Copy.fill(Copy.a11y_open_main_session, this.chat.name);
+    const pinned = this.chat.pinned
+      ? Copy.fill2(Copy.a11y_selection, open, Copy.a11y_session_pinned) : open;
+    return this.running()
+      ? Copy.fill2(Copy.a11y_selection, pinned, Copy.a11y_session_running) : pinned;
+  }
+
   build() {
     Column({ space: AppSpace.xxs }) {
       Row({ space: AppSpace.xs }) {
@@ -32,12 +40,14 @@ export struct ForegroundCard {
           .backgroundColor(AppColor.accent_action)
           .padding({ left: AppSpace.sm, right: AppSpace.sm, top: AppSpace.xxs, bottom: AppSpace.xxs })
           .borderRadius(AppRadius.control)
+          .accessibilityLevel('no')
         if (this.chat.pinned) {
           Text(Copy.home_row_pinned)
             .fontSize(AppType.caption)
+            .accessibilityLevel('no')
         }
         if (this.running()) {
-          Text(Copy.home_running_chip)
+          Text(Copy.home_row_running)
             .fontSize(AppType.caption)
             .fontColor(AppColor.success)
         }
@@ -45,6 +55,7 @@ export struct ForegroundCard {
         Text(Copy.home_resume)
           .fontSize(AppType.secondary)
           .fontColor(AppColor.accent_text)
+          .accessibilityLevel('no')
       }
       .width('100%')
 
@@ -69,6 +80,8 @@ export struct ForegroundCard {
     .onClick(() => {
       this.onOpen(this.chat);
     })
+    .accessibilityText(this.openLabel())
+    .accessibilityDescription(Copy.a11y_session_menu_hint)
   }
 }
 
@@ -85,6 +98,15 @@ export struct SessionRow {
     return zoneStamp(this.chat.updated_at);
   }
 
+  private openLabel(): string {
+    const template = this.chat.archived ? Copy.a11y_open_archived_session : Copy.a11y_open_session;
+    const open = Copy.fill(template, this.chat.name);
+    const pinned = this.chat.pinned
+      ? Copy.fill2(Copy.a11y_selection, open, Copy.a11y_session_pinned) : open;
+    return this.running()
+      ? Copy.fill2(Copy.a11y_selection, pinned, Copy.a11y_session_running) : pinned;
+  }
+
   build() {
     Column({ space: AppSpace.xxs }) {
       Row({ space: AppSpace.xs }) {
@@ -94,6 +116,7 @@ export struct SessionRow {
         if (this.chat.pinned) {
           Text(Copy.home_row_pinned)
             .fontSize(AppType.caption)
+            .accessibilityLevel('no')
         }
         if (this.running()) {
           // A plain filled box, not Circle().fill(): that overload landed after
@@ -103,6 +126,7 @@ export struct SessionRow {
             .height(AppSize.status_dot)
             .backgroundColor(AppColor.success)
             .borderRadius(AppRadius.pill)
+            .accessibilityLevel('no')
         }
         Text(this.chat.name)
           .fontSize(AppType.body)
@@ -139,5 +163,7 @@ export struct SessionRow {
     .onClick(() => {
       this.onOpen(this.chat);
     })
+    .accessibilityText(this.openLabel())
+    .accessibilityDescription(Copy.a11y_session_menu_hint)
   }
 }

@@ -109,6 +109,9 @@ struct SettingsPage {
         .fontColor(AppColor.text)
       TextInput({ text: value, placeholder: placeholder })
         .type(secret ? InputType.Password : InputType.Normal)
+        .accessibilityText(label)
+        .accessibilityDescription(!secret && value.length > 0
+          ? Copy.fill(Copy.a11y_current_value, value) : '')
         .fontSize(AppType.body)
         .fontColor(AppColor.text)
         .backgroundColor(AppColor.surface)
@@ -130,6 +133,7 @@ struct SettingsPage {
         .fontSize(AppType.subtitle)
         .fontWeight(FontWeight.Bold)
         .fontColor(AppColor.text)
+        .accessibilityLevel('header')
       Text(note)
         .fontSize(AppType.caption)
         .fontColor(AppColor.text_tertiary)
@@ -139,16 +143,19 @@ struct SettingsPage {
   }
 
   @Builder
-  serverRow(url: string) {
+  serverRow(url: string, index: number) {
     Row({ space: AppSpace.sm }) {
       Text(url)
         .fontSize(AppType.body)
         .fontColor(AppColor.text)
+        .accessibilityText(Copy.fill2(Copy.a11y_selection,
+          Copy.fillN(Copy.a11y_server_n, index + 1), url))
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .layoutWeight(1)
       AppButton({
         label: Copy.config_delete,
+        a11yLabel: Copy.fill(Copy.a11y_delete_server, url),
         quiet: true,
         onTap: (): void => {
           this.removeServer(url);
@@ -177,6 +184,7 @@ struct SettingsPage {
             .fontSize(AppType.title)
             .fontWeight(FontWeight.Bold)
             .fontColor(AppColor.text)
+            .accessibilityLevel('header')
         }
         .width(AppMeasure.text(this.wBp))
         .margin({ top: AppSpace.lg })
@@ -188,13 +196,14 @@ struct SettingsPage {
             .fontColor(AppColor.warning_text)
             .width(AppMeasure.text(this.wBp))
         }
-        ForEach(this.urls, (url: string) => {
-          this.serverRow(url)
+        ForEach(this.urls, (url: string, index: number) => {
+          this.serverRow(url, index)
         }, (url: string): string => url)
 
         Row({ space: AppSpace.sm }) {
           TextInput({ text: this.newUrl, placeholder: Copy.config_new_placeholder })
             .fontSize(AppType.body)
+            .accessibilityText(Copy.a11y_server_field)
             .fontColor(AppColor.text)
             .backgroundColor(AppColor.surface)
             .border({ width: AppLine.thin, color: AppColor.border })
@@ -229,6 +238,9 @@ struct SettingsPage {
           Row({ space: AppSpace.sm }) {
             TextInput({ text: this.portText, placeholder: `${LanScan.DEFAULT_PORT}` })
               .type(InputType.Number)
+              .accessibilityText(Copy.config_port_label)
+              .accessibilityDescription(this.portText.length > 0
+                ? Copy.fill(Copy.a11y_current_value, this.portText) : '')
               .fontSize(AppType.body)
               .fontColor(AppColor.text)
               .backgroundColor(AppColor.surface)

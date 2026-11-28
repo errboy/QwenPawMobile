@@ -21,11 +21,14 @@ import { Transport } from '../net/Transport';
 import { MediaLoader } from '../media/MediaLoader';
 import { LongTextStore } from '../media/LongTextStore';
 import { AudioPlayer } from '../media/AudioPlayer';
-import { Parts } from '../model/Parts';
 import { ChatRef } from '../model/Dtos';
 import { GlobalPoller } from '../polling/GlobalPoller';
 import { AppStore } from './AppStore';
 import { ChatStore } from './ChatStore';
+
+/** Detached, finished transcripts kept for a quick return; live runs are never counted. */
+const MAX_IDLE_CHATS: number = 4;
+const MAX_SAVED_LABELS: number = 512;
 
 export class StoreHub {
   readonly transport: Transport;
@@ -44,6 +47,8 @@ export class StoreHub {
   readonly poller: GlobalPoller;
   readonly app: AppStore;
   private readonly chatStores: Map<string, ChatStore> = new Map();
+  /** File labels outlive an evicted transcript, so cleanup names stay meaningful. */
+  private readonly savedLabels: Map<string, string> = new Map();
   private static instance?: StoreHub;
   private ready?: Promise<void>;
   context?: common.Context;
@@ -82,16 +87,60 @@ export class StoreHub {
     const existing = this.chatStores.get(ref.chatId);
     if (existing !== undefined) {
       existing.rebind(ref.chatId, ref.sessionId, ref.userId);
+      // Map order doubles as recency order for idle-store eviction.
+      this.chatStores.delete(ref.chatId);
+      this.chatStores.set(ref.chatId, existing);
+      this.trimIdleStores(ref.chatId);
       return existing;
     }
     const created = new ChatStore(ref, this.chatApi, this.uploadApi, this.approvalApi,
       this.media, this.audio);
     this.chatStores.set(ref.chatId, created);
+    this.poller.register(created);
+    this.trimIdleStores(ref.chatId);
     return created;
   }
 
   peekChatStore(chatId: string): ChatStore | undefined {
     return this.chatStores.get(chatId);
+  }
+
+  /** Called when a page leaves. Finished idle windows beyond the cap are released. */
+  releaseChatStore(): void {
+    this.trimIdleStores();
+  }
+
+  private trimIdleStores(protectedId: string = ''): void {
+    let idle = 0;
+    const ids = Array.from(this.chatStores.keys());
+    // Walk newest first. Keeping the first four in insertion order would retain
+    // the oldest transcripts and evict the window the user just left.
+    for (let i = ids.length - 1; i >= 0; i--) {
+      const chatId = ids[i];
+      const store = this.chatStores.get(chatId);
+      if (store === undefined || chatId === protectedId || !store.canEvict()) {
+        continue;
+      }
+      idle += 1;
+      if (idle <= MAX_IDLE_CHATS) {
+        continue;
+      }
+      store.rememberLabels(this.savedLabels, (ref: string): string => this.media.nameOf(ref));
+      this.trimSavedLabels();
+      this.poller.unregister(store);
+      store.dispose();
+      this.chatStores.delete(chatId);
+    }
+  }
+
+  private trimSavedLabels(): void {
+    while (this.savedLabels.size > MAX_SAVED_LABELS) {
+      const oldest = this.savedLabels.keys().next().value as string | undefined;
+      if (oldest === undefined) {
+        return;
+      }
+      this.savedLabels.delete(oldest);
+    }
   }
 
   /**
@@ -116,6 +165,9 @@ export class StoreHub {
   forgetChat(chatId: string): void {
     const store = this.chatStores.get(chatId);
     if (store !== undefined) {
+      store.rememberLabels(this.savedLabels, (ref: string): string => this.media.nameOf(ref));
+      this.trimSavedLabels();
+      this.poller.unregister(store);
       store.dispose();
       this.chatStores.delete(chatId);
     }
@@ -208,22 +260,13 @@ export class StoreHub {
   /** On-disk name of every reference an open store holds → the name the user saw. */
   private cachedLabels(): Map<string, string> {
     const out: Map<string, string> = new Map();
+    this.savedLabels.forEach((label: string, name: string): void => {
+      out.set(name, label);
+    });
     for (const store of this.chatStores.values()) {
-      for (const item of store.items) {
-        this.rememberLabel(out, item.videoRef, Parts.leafOf(item.videoRef));
-        this.rememberLabel(out, item.audioRef, Parts.leafOf(item.audioRef));
-        // The naming the asset panel already shows for the same object: a file by
-        // the last two segments of its path.
-        this.rememberLabel(out, item.fileRef, Parts.shortPath(item.fileName));
-      }
+      store.rememberLabels(out, (ref: string): string => this.media.nameOf(ref));
     }
     return out;
-  }
-
-  private rememberLabel(out: Map<string, string>, ref: string, label: string): void {
-    if (ref.length > 0 && label.length > 0) {
-      out.set(this.media.nameOf(ref), label);
-    }
   }
 
   /**
@@ -261,11 +304,25 @@ export class StoreHub {
   reset(): void {
     this.audio.stop();
     this.chatStores.forEach((store: ChatStore): void => {
+      this.poller.unregister(store);
       store.dispose();
     });
     this.chatStores.clear();
+    this.savedLabels.clear();
     this.media.clear();
+    this.poller.reset();
     this.poller.stop();
+  }
+
+  /** Foreground refresh waits for restore and never polls a signed-out account. */
+  async resumePolling(): Promise<void> {
+    if (this.ready === undefined) {
+      return;
+    }
+    await this.ready;
+    if (this.app.hasSavedSession()) {
+      this.poller.resume();
+    }
   }
 
   /**
@@ -291,8 +348,7 @@ export class StoreHub {
     await this.app.restore(ctx);
     if (this.app.hasSavedSession()) {
       await this.app.refreshAgents();
-      this.poller.start();
-      this.poller.poke();
+      this.poller.resume();
     }
   }
 }

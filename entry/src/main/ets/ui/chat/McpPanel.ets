@@ -42,6 +42,7 @@ export struct McpPanel {
       Text('·')
         .fontSize(AppType.caption)
         .fontColor(tool.enabled ? AppColor.text_secondary : AppColor.text_quaternary)
+        .accessibilityLevel('no')
       Text(tool.name)
         .fontSize(AppType.caption)
         .fontColor(tool.enabled ? AppColor.text : AppColor.text_quaternary)
@@ -58,6 +59,9 @@ export struct McpPanel {
       }
     }
     .width('100%')
+    .accessibilityGroup(true)
+    .accessibilityText(`${tool.name}，${tool.enabled ? Copy.a11y_tool_enabled : Copy.a11y_tool_disabled}`)
+    .accessibilityDescription(tool.description)
   }
 
   @Builder
@@ -104,6 +108,10 @@ export struct McpPanel {
     .onClick((): void => {
       this.onToggle(row.key);
     })
+    .accessibilityText(Copy.fill(
+      row.key === this.expanded ? Copy.a11y_mcp_collapse : Copy.a11y_mcp_expand,
+      this.title(row)))
+    .accessibilityDescription(row.enabled ? row.transport : Copy.mcp_off)
   }
 
   build() {
@@ -114,6 +122,7 @@ export struct McpPanel {
         .width('100%')
         .height('100%')
         .backgroundColor(AppColor.scrim)
+        .accessibilityLevel('no')
         .onClick((): void => {
           this.onClose();
         })
@@ -125,6 +134,7 @@ export struct McpPanel {
             .fontWeight(FontWeight.Bold)
             .fontColor(AppColor.text)
             .layoutWeight(1)
+            .accessibilityLevel('header')
           Text(Copy.mcp_close)
             .fontSize(AppType.body)
             .fontColor(AppColor.accent_text)

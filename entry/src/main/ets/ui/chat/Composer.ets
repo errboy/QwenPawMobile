@@ -18,7 +18,7 @@
 import { AppButton } from '../common/AppButton';
 import { AppColor, AppLine, AppRadius, AppSize, AppSpace, AppType, AppWidth } from '../../theme/Theme';
 import { Attachment, AttachSource } from '../../model/Attachment';
-import { Choice, SelectorSpec } from '../../model/Choices';
+import { Choice, SelectorKey, SelectorSpec } from '../../model/Choices';
 import { SkillSpec, SlashCommand } from '../../model/Dtos';
 import { Copy } from '../../l10n/Copy';
 
@@ -96,18 +96,21 @@ export struct Composer {
   private attachMenu(): MenuElement[] {
     const gallery: MenuElement = {
       value: Copy.chat_attach_gallery,
+      enabled: !this.uploading,
       action: (): void => {
         this.onPick(AttachSource.GALLERY);
       }
     };
     const files: MenuElement = {
       value: Copy.chat_attach_files,
+      enabled: !this.uploading,
       action: (): void => {
         this.onPick(AttachSource.FILES);
       }
     };
     const audio: MenuElement = {
       value: Copy.chat_attach_audio,
+      enabled: !this.uploading,
       action: (): void => {
         this.onPick(AttachSource.AUDIO);
       }
@@ -218,6 +221,29 @@ export struct Composer {
     return this.rising ? Copy.chat_voice_cancel : Copy.chat_voice_release;
   }
 
+  private selectorName(spec: SelectorSpec): string {
+    if (spec.key === SelectorKey.LOOP) {
+      return Copy.a11y_selector_loop;
+    }
+    if (spec.key === SelectorKey.MODEL) {
+      return Copy.a11y_selector_model;
+    }
+    if (spec.key === SelectorKey.APPROVAL) {
+      return Copy.a11y_selector_approval;
+    }
+    return spec.key;
+  }
+
+  private selectorLabel(spec: SelectorSpec): string {
+    const name = this.selectorName(spec);
+    for (const choice of spec.choices) {
+      if (choice.selected) {
+        return Copy.fill2(Copy.a11y_selector, name, choice.label);
+      }
+    }
+    return Copy.fill(Copy.a11y_selector_empty, name);
+  }
+
   private canSend(): boolean {
     return !this.uploading && (this.text.trim().length > 0 || this.attachments.length > 0);
   }
@@ -269,6 +295,7 @@ export struct Composer {
       .fontWeight(FontWeight.Medium)
       .width('100%')
       .padding({ left: AppSpace.sm, right: AppSpace.sm, top: AppSpace.xxs })
+      .accessibilityLevel('header')
   }
 
   @Builder
@@ -282,9 +309,13 @@ export struct Composer {
         .maxLines(1)
         .textOverflow({ overflow: TextOverflow.Ellipsis })
         .constraintSize({ maxWidth: AppWidth.chip_max })
+        .accessibilityLevel('no')
       Text('×')
         .fontSize(AppType.body)
         .fontColor(AppColor.text_tertiary)
+        .accessibilityText(item.ref.length > 0
+          ? Copy.fill(Copy.a11y_remove_quoted_attachment, item.name)
+          : Copy.fill(Copy.a11y_remove_attachment, item.name))
         .onClick(() => {
           this.onRemove(item.key);
         })
@@ -318,6 +349,9 @@ export struct Composer {
     .onClick(() => {
       this.onPickCommand(item.name);
     })
+    .accessibilityGroup(true)
+    .accessibilityText(Copy.fill(Copy.a11y_choose_command, item.name))
+    .accessibilityDescription(item.description)
   }
 
   build() {
@@ -341,6 +375,8 @@ export struct Composer {
           .onClick(() => {
             this.onToggleMode();
           })
+          .accessibilityText(this.voiceMode ? Copy.a11y_mode_text : Copy.a11y_mode_voice)
+          .accessibilityDescription(this.recording ? Copy.a11y_disabled : '')
 
         Text('＋')
           .fontSize(AppType.title)
@@ -350,6 +386,7 @@ export struct Composer {
           .height(AppSize.icon_hit)
           .backgroundColor(AppColor.surface_raised)
           .borderRadius(AppRadius.pill)
+          .accessibilityText(Copy.a11y_more_actions)
           .bindMenu(this.attachMenu())
 
         // The IME's own clear key is dead on some phones (reproduced in Huawei
@@ -376,6 +413,8 @@ export struct Composer {
               this.onTextChanged();
             }
           })
+          .accessibilityText(this.text.length > 0 ? Copy.a11y_clear_input : Copy.a11y_clear_input_empty)
+          .accessibilityDescription(this.text.length > 0 ? '' : Copy.a11y_disabled)
       }
       .width('100%')
       .alignItems(VerticalAlign.Center)
@@ -396,6 +435,7 @@ export struct Composer {
                 .backgroundColor(AppColor.surface_raised)
                 .border({ width: AppLine.thin, color: AppColor.border })
                 .borderRadius(AppRadius.pill)
+                .accessibilityText(this.selectorLabel(spec))
                 .bindMenu(this.choiceMenu(spec))
             }
           }, (spec: SelectorSpec): string => this.chipKey(spec))

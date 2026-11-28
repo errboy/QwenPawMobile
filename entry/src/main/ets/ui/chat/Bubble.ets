@@ -21,8 +21,10 @@ import { MarkdownView } from './MarkdownView';
 
 @Component
 export struct Bubble {
-  @ObjectLink item: UiMessage;
+  @Watch('itemChanged') @ObjectLink item: UiMessage;
   onRecall: (key: string) => void = (): void => {};
+  /** Only mounted bubbles ask the store to fetch media; off-screen history stays cold. */
+  onVisible: (key: string, visible: boolean) => void = (): void => {};
   /** A ready image opens full-screen; the page owns that overlay, not this file. */
   onZoomImage: (key: string) => void = (): void => {};
   onToggleAudio: (key: string) => void = (): void => {};
@@ -41,6 +43,68 @@ export struct Bubble {
    */
   @State private thinkOverride: boolean = false;
   @State private thinkOpen: boolean = false;
+  private mounted: boolean = false;
+  private visibleKey: string = '';
+  private visibleImageRef: string = '';
+  private visibleVideoRef: string = '';
+
+  aboutToAppear(): void {
+    this.mounted = true;
+    this.notifyVisible();
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.notifyVisible();
+  }
+
+  /** LazyForEach may reuse a subtree while rebinding it to a new history item. */
+  private itemChanged(): void {
+    this.notifyVisible();
+  }
+
+  /**
+   * A stream can add media to an already mounted text bubble. ObjectLink redraws
+   * the bubble but does not rerun appear, so compare the media identity as well as
+   * the message key. The callback is idempotent for ordinary text-only deltas.
+   */
+  private notifyVisible(): void {
+    const key = this.item.key;
+    const imageRef = this.item.imageRef;
+    const videoRef = this.item.videoRef;
+    if (!this.mounted) {
+      const previous = this.visibleKey;
+      this.visibleKey = '';
+      this.visibleImageRef = '';
+      this.visibleVideoRef = '';
+      if (previous.length > 0) {
+        this.onVisible(previous, false);
+      }
+      return;
+    }
+    if (key !== this.visibleKey) {
+      const previous = this.visibleKey;
+      this.visibleKey = key;
+      this.visibleImageRef = imageRef;
+      this.visibleVideoRef = videoRef;
+      if (previous.length > 0) {
+        this.onVisible(previous, false);
+      }
+      if (key.length > 0) {
+        this.onVisible(key, true);
+      }
+      return;
+    }
+    if (imageRef !== this.visibleImageRef || videoRef !== this.visibleVideoRef) {
+      // Same row, new attachment: reconcile its lease without a false/true pair
+      // that would drop and immediately fetch the replacement.
+      this.visibleImageRef = imageRef;
+      this.visibleVideoRef = videoRef;
+      if (key.length > 0) {
+        this.onVisible(key, true);
+      }
+    }
+  }
 
   private thinkShown(): boolean {
     return this.thinkOverride ? this.thinkOpen : this.item.streaming;
@@ -122,6 +186,17 @@ export struct Bubble {
 
   private viewCue(): string {
     return this.openable() ? Copy.chat_file_view : '';
+  }
+
+  private fileLabel(): string {
+    if (this.item.fileBusy) {
+      return Copy.fill(Copy.a11y_file_opening, this.fileNameShown());
+    }
+    if (this.openable()) {
+      return Copy.fill(Copy.a11y_open_file, this.fileNameShown());
+    }
+    return this.item.fileName.length > 0
+      ? Copy.fill(Copy.a11y_file_unavailable, this.fileNameShown()) : Copy.chat_file_unavailable;
   }
 
   /**
@@ -210,6 +285,8 @@ export struct Bubble {
         .onClick(() => {
           this.onZoomImage(this.item.key);
         })
+        .accessibilityText(Copy.a11y_open_image)
+        .accessibilityDescription(Copy.a11y_quote_image_hint)
         // A ready image is the whole bubble, and it eats the long press: without its
         // own binding the quote menu only opens on the few pixels of margin around it.
         .bindContextMenu(this.quoteMenu(), ResponseType.LongPress)
@@ -240,6 +317,7 @@ export struct Bubble {
         // over a 220vp height is 2.5:1, mostly black around a 4:3 clip.
         .width(AppWidth.bubble_max)
         .constraintSize({ maxWidth: AppSize.video_max, maxHeight: AppSize.image_max })
+        .accessibilityText(Copy.a11y_video_message)
         .bindContextMenu(this.quoteMenu(), ResponseType.LongPress)
     } else if (this.item.video !== undefined && this.item.video.failed) {
       Text(Copy.chat_video_unavailable)
@@ -271,6 +349,9 @@ export struct Bubble {
       .onClick(() => {
         this.onToggleAudio(this.item.key);
       })
+      .accessibilityGroup(true)
+      .accessibilityText(this.item.audioPlaying ? Copy.a11y_stop_audio : Copy.a11y_play_audio)
+      .accessibilityDescription(Copy.a11y_quote_audio_hint)
       .bindContextMenu(this.quoteMenu(), ResponseType.LongPress)
     }
   }
@@ -313,6 +394,9 @@ export struct Bubble {
           this.onOpenFile(this.item);
         }
       })
+      .accessibilityGroup(true)
+      .accessibilityText(this.fileLabel())
+      .accessibilityDescription(this.fileMeta())
       // Same reason the image carries its own binding: the card fills the bubble, so
       // without it「引用这个文件」would only open on the padding under the name.
       .bindContextMenu(this.quoteMenu(), ResponseType.LongPress)
@@ -344,6 +428,19 @@ export struct Bubble {
   }
 
   build() {
+    Column() {
+      this.bubbleContent()
+    }
+    .width('100%')
+    // A media ref can arrive after mount and change the bubble's measured area.
+    // ArkUI permits callbacks here, not statements in build/@Builder.
+    .onAreaChange((): void => {
+      this.notifyVisible();
+    })
+  }
+
+  @Builder
+  bubbleContent() {
     if (this.item.kind === UiKind.NOTICE) {
       Row() {
         Text(this.item.text)
@@ -372,6 +469,7 @@ export struct Bubble {
       .onClick(() => {
         this.onRecall(this.item.key);
       })
+      .accessibilityDescription(Copy.a11y_recall_queued)
     } else if (this.item.role === Role.USER) {
       Column({ space: AppSpace.xxs }) {
         if (this.item.imageRef.length > 0) {
@@ -443,6 +541,10 @@ export struct Bubble {
           .onClick((): void => {
             this.toggleTool();
           })
+          .accessibilityGroup(true)
+          .accessibilityText(this.toolOpen
+            ? Copy.fill(Copy.a11y_tool_collapse, this.item.name)
+            : Copy.fill(Copy.a11y_tool_expand, this.item.name))
           if (this.item.fileName.length > 0) {
             Text(Copy.fill(Copy.chat_tool_label, this.item.name))
               .fontSize(AppType.caption)
@@ -480,6 +582,8 @@ export struct Bubble {
         .onClick((): void => {
           this.toggleThink();
         })
+        .accessibilityGroup(true)
+        .accessibilityText(this.thinkShown() ? Copy.a11y_reasoning_collapse : Copy.a11y_reasoning_expand)
         if (this.thinkShown()) {
           Text(this.item.text)
             .fontSize(AppType.caption)

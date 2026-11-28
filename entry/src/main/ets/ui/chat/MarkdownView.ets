@@ -11,13 +11,23 @@
  * The bubble's own background, padding and border stay in Bubble: this component
  * only ever sizes to its content, so a short reply is still a short bubble.
  */
-import { AppColor, AppFont, AppLine, AppRadius, AppSpace, AppType } from '../../theme/Theme';
-import { MdAlign, MdBlock, MdCell, MdKind, MdRow, MdRun, Markdown } from './Markdown';
+import { Bp } from '../../core/Breakpoint';
+import { Copy } from '../../l10n/Copy';
+import { AppColor, AppFont, AppLine, AppRadius, AppSize, AppSpace, AppType } from '../../theme/Theme';
+import { MdAlign, MdBlock, MdCell, MdKey, MdKind, MdRow, MdRun, Markdown } from './Markdown';
+
+/** One 'header: value' line inside a stacked table card. */
+class MdPair {
+  index: number = 0;
+  label: string = '';
+  cell: MdCell = new MdCell();
+}
 
 @Component
 export struct MarkdownView {
   @Prop src: string = '';
   @Prop streaming: boolean = false;
+  @StorageProp(Bp.KEY) wBp: string = Bp.sm;
   bodySize: Resource = AppType.message;
   tint: Resource = AppColor.text;
   private blocks: MdBlock[] = [];
@@ -64,56 +74,76 @@ export struct MarkdownView {
   private static caret(): MdRun {
     const run = new MdRun();
     run.text = ' ▍';
+    run.caret = true;
     return run;
   }
 
-  private static rowLen(row: MdRow): number {
-    let n: number = 0;
-    for (const cell of row.cells) {
-      n += MarkdownView.cellLen(cell);
+  private static runText(runs: MdRun[]): string {
+    let s: string = '';
+    for (let i = 0; i < runs.length; i++) {
+      s += runs[i].text;
     }
-    return n;
+    return s;
   }
 
-  private static cellLen(cell: MdCell): number {
-    let n: number = 0;
-    for (const run of cell.runs) {
-      n += run.text.length;
-    }
-    return n;
+  /** In a stacked table the header row becomes per-record labels, so it draws no card. */
+  private static bodyRows(block: MdBlock): MdRow[] {
+    return block.rows.length > 1 ? block.rows.slice(1) : [];
   }
 
   /**
-   * A block's own text length is part of its key on purpose: without it a growing
-   * stream keeps the same key and ForEach hands back the stale child. Table cells
-   * count too, or a row that gains a word mid-stream never redraws.
+   * The lines under a stacked card's title: every column but the first, each paired
+   * with the header cell of the same index. Indexes always line up because both rows
+   * are cut to the delimiter row's column count.
    */
-  private sig(block: MdBlock, index: number): string {
-    let n: number = 0;
-    for (let i = 0; i < block.runs.length; i++) {
-      n += block.runs[i].text.length;
+  private static pairsOf(head: MdRow, row: MdRow): MdPair[] {
+    const out: MdPair[] = [];
+    for (let i = 1; i < row.cells.length; i++) {
+      const pair = new MdPair();
+      pair.index = i;
+      pair.label = i < head.cells.length ? MarkdownView.runText(head.cells[i].runs) : '';
+      pair.cell = row.cells[i];
+      out.push(pair);
     }
-    for (let i = 0; i < block.lines.length; i++) {
-      n += block.lines[i].length;
-    }
-    for (let i = 0; i < block.rows.length; i++) {
-      n += MarkdownView.rowLen(block.rows[i]);
-    }
-    return `${index}:${block.kind}:${block.depth}:${block.marker}:${n}`;
+    return out;
   }
 
+  /**
+   * Columns at or under this draw as a grid; past it the table goes stacked.
+   * Measured on a 1224px phone: the bubble is 82% of the panel, its content is
+   * 870px, and equal-weight columns leave (870 / n - 24) / 44 hanzi per cell. At
+   * five that is three characters, and '主会话' already wraps inside its own box,
+   * so five columns is not a narrow table any more than a folded map is a picture.
+   * At 240vp the same arithmetic costs a column: four left '消息数' one hanzi per
+   * line, three tall, which is the squeeze this asks the bucket about.
+   */
+  private gridCols(): number {
+    return this.wBp === Bp.xs ? 3 : 4;
+  }
+
+  /**
+   * Three steps, not six. 16fp is the only real step above 15fp body text on this
+   * ladder (20 is the next one after that), so '##' and '###' share it: on a phone
+   * a heading that is only bold is indistinguishable from a bold lead-in sentence,
+   * which is what an agent writes constantly. '####' and deeper stay body-bold and
+   * keep their own block spacing.
+   */
   private headSize(block: MdBlock): Resource {
     if (block.depth === 1) {
       return AppType.title;
     }
-    return block.depth === 2 ? AppType.subtitle : this.bodySize;
+    return block.depth <= 3 ? AppType.subtitle : this.bodySize;
   }
 
   @Builder
   runs(items: MdRun[], size: Resource, forceBold: boolean) {
     Text() {
       ForEach(items, (run: MdRun) => {
-        if (run.code) {
+        if (run.caret) {
+          Span(run.text)
+            .fontSize(size)
+            .accessibilityLevel('no')
+        } else if (run.code) {
           Span(run.text)
             .fontFamily(AppFont.mono)
             .fontSize(size)
@@ -135,7 +165,7 @@ export struct MarkdownView {
               color: this.tint
             })
         }
-      }, (run: MdRun, index: number) => `${index}:${run.text}`)
+      }, (run: MdRun, index: number) => `${index}:${MdKey.run(run)}`)
     }
     .fontSize(size)
     .fontColor(this.tint)
@@ -152,14 +182,42 @@ export struct MarkdownView {
       .borderRadius(AppRadius.control)
       .padding(AppSpace.sm)
       .copyOption(CopyOptions.LocalDevice)
+      .accessibilityDescription(Copy.a11y_code_block)
+  }
+
+  /**
+   * A task list's box, drawn rather than typed. The glyphs for a checkbox (U+2610
+   * and friends) are the same block this device rendered '⏳' as a tofu box in, so
+   * a character here would be a coin flip; a border and a fill are not. Colours
+   * match the only other checkbox in the app, in the cleanup list.
+   */
+  @Builder
+  taskBox(done: boolean) {
+    Column()
+      .width(AppSize.task_box)
+      .height(AppSize.task_box)
+      .borderRadius(AppRadius.task)
+      .border({ width: AppLine.emphasis, color: AppColor.border_strong })
+      .backgroundColor(done ? AppColor.accent_action : Color.Transparent)
+      .margin({ top: AppSpace.xxs })
+      .accessibilityLevel('no')
+  }
+
+  private static numbered(marker: string): boolean {
+    return /^\d/.test(marker);
   }
 
   @Builder
   listBlock(block: MdBlock) {
     Row({ space: AppSpace.xs }) {
-      Text(block.marker)
-        .fontSize(this.bodySize)
-        .fontColor(AppColor.text_tertiary)
+      if (block.task === 0) {
+        Text(block.marker)
+          .fontSize(this.bodySize)
+          .fontColor(AppColor.text_tertiary)
+          .accessibilityLevel(MarkdownView.numbered(block.marker) ? 'yes' : 'no')
+      } else {
+        this.taskBox(block.task === 2)
+      }
       Column() {
         this.runs(block.runs, this.bodySize, false)
       }
@@ -167,6 +225,19 @@ export struct MarkdownView {
       .layoutWeight(1)
     }
     .alignItems(VerticalAlign.Top)
+    .padding({ left: MarkdownView.indentPad(block.indent) })
+    .accessibilityGroup(block.task !== 0)
+    .accessibilityText(block.task === 0 ? '' : Copy.fill(
+      block.task === 2 ? Copy.a11y_task_done : Copy.a11y_task_todo,
+      MarkdownView.runText(block.runs)))
+  }
+
+  /** Two steps in, not three: past 16vp the line has no room left to wrap in. */
+  private static indentPad(level: number): ResourceStr | number {
+    if (level === 1) {
+      return AppSpace.sm;
+    }
+    return level >= 2 ? AppSpace.lg : 0;
   }
 
   @Builder
@@ -209,7 +280,7 @@ export struct MarkdownView {
               top: AppSpace.xxs,
               bottom: AppSpace.xxs
             })
-          }, (cell: MdCell, ci: number) => `${ci}:${MarkdownView.cellLen(cell)}`)
+          }, (cell: MdCell, ci: number) => `${ci}:${MdKey.cell(cell)}`)
         }
         .width('100%')
         .alignItems(VerticalAlign.Top)
@@ -218,12 +289,63 @@ export struct MarkdownView {
           width: { bottom: ri === block.rows.length - 1 ? 0 : AppLine.thin },
           color: AppColor.border_subtle
         })
-      }, (row: MdRow, ri: number) => `${ri}:${row.head ? 'h' : 'b'}:${MarkdownView.rowLen(row)}`)
+      }, (row: MdRow, ri: number) => `${ri}:${MdKey.row(row)}`)
     }
     .width('100%')
     .border({ width: AppLine.thin, color: AppColor.border_subtle })
     .borderRadius(AppRadius.control)
     .clip(true)
+    .accessibilityDescription(Copy.fillNums(Copy.a11y_table_overview,
+      [block.rows.length, block.columns]))
+  }
+
+  /**
+   * One record to a card, for a table whose columns would each hold three characters
+   * side by side. The first column is the card's title and the rest are label lines,
+   * so every value gets the whole 870px instead of a slice of it. Nothing is dropped:
+   * the same cells the desktop lays out in a grid, this reads top to bottom.
+   */
+  @Builder
+  stackedTable(block: MdBlock) {
+    Column() {
+      ForEach(MarkdownView.bodyRows(block), (row: MdRow, ri: number) => {
+        Column({ space: AppSpace.xxs }) {
+          this.runs(row.cells[0].runs, this.bodySize, true)
+          ForEach(MarkdownView.pairsOf(block.rows[0], row), (pair: MdPair) => {
+            Row({ space: AppSpace.xs }) {
+              Text(pair.label)
+                .fontSize(AppType.secondary)
+                .fontColor(AppColor.text_tertiary)
+              Column() {
+                this.runs(pair.cell.runs, AppType.secondary, false)
+              }
+              .alignItems(HorizontalAlign.Start)
+              .layoutWeight(1)
+            }
+            .alignItems(VerticalAlign.Top)
+            .width('100%')
+          }, (pair: MdPair) => `${pair.index}:${MdKey.cell(pair.cell)}`)
+        }
+        .alignItems(HorizontalAlign.Start)
+        .width('100%')
+        .padding({
+          left: AppSpace.sm,
+          right: AppSpace.sm,
+          top: AppSpace.xs,
+          bottom: AppSpace.xs
+        })
+        .border({
+          width: { bottom: ri === block.rows.length - 2 ? 0 : AppLine.thin },
+          color: AppColor.border_subtle
+        })
+      }, (row: MdRow, ri: number) => `${ri}:${MdKey.row(row)}`)
+    }
+    .width('100%')
+    .border({ width: AppLine.thin, color: AppColor.border_subtle })
+    .borderRadius(AppRadius.control)
+    .clip(true)
+    .accessibilityDescription(Copy.fillNums(Copy.a11y_table_overview,
+      [block.rows.length, block.columns]))
   }
 
   build() {
@@ -234,25 +356,34 @@ export struct MarkdownView {
         } else if (block.kind === MdKind.rule) {
           Divider()
             .color(AppColor.border_strong)
+            .accessibilityLevel('no')
 
         } else if (block.kind === MdKind.head) {
           Column() {
             this.runs(block.runs, this.headSize(block), true)
           }
           .alignItems(HorizontalAlign.Start)
+          .accessibilityLevel('header')
         } else if (block.kind === MdKind.list) {
           this.listBlock(block)
         } else if (block.kind === MdKind.quote) {
           this.quoteBlock(block)
         } else if (block.kind === MdKind.table) {
-          this.tableBlock(block)
+          // A stream recognises a table as soon as its delimiter lands. Until the
+          // first data row arrives, draw the header as a grid: stacked mode uses
+          // that row only as labels and would otherwise show an empty bordered box.
+          if (block.columns > this.gridCols() && block.rows.length > 1) {
+            this.stackedTable(block)
+          } else {
+            this.tableBlock(block)
+          }
         } else {
           Column() {
             this.runs(block.runs, this.bodySize, false)
           }
           .alignItems(HorizontalAlign.Start)
         }
-      }, (block: MdBlock, index: number) => this.sig(block, index))
+      }, (block: MdBlock, index: number) => MdKey.block(block, index, this.wBp))
     }
     .alignItems(HorizontalAlign.Start)
   }

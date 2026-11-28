@@ -1,120 +1,109 @@
 # 02 · 从源码构建与签名
 
-> 结论先行：**编译不需要任何账号或证书**，`devecocli build` 在干净克隆上就能过；
-> 只有"装到真机"这一步需要签名材料，而签名材料是本机的、不进仓库。
+> 结论：源码检查和无签名构建不需要华为账号或证书；装到设备需要有效签名。
+> 真实签名材料只保存在本机，不进入公开仓库。
 
 ## 1. 环境
 
-| 需要 | 版本 | 说明 |
-| --- | --- | --- |
-| DevEco Studio | 6.x（实测 `26.0.0.621`） | 自带 hvigor、node、ohpm、SDK 管理器 |
-| HarmonyOS SDK | API 20 及以上 | `build-profile.json5` 声明 `targetSdkVersion` / `compatibleSdkVersion` 均为 `6.0.0(20)` |
-| DevEco CLI | 实测 `1.3.4`；**随 DevEco Studio 提供**，装了 IDE 再启用它 | 把 build / run / device / ui / log 串成一条命令，本文命令都以它为例 |
-
-没有 CLI 也可以：全部动作用 DevEco Studio 的菜单（Build → Build Hap(s)）+ `hdc install` 完成。
-
-**从哪儿搞到这些**：DevEco Studio 从华为官网下载（<https://cn.devecostudio.huawei.com/>，
-历史版本在 <https://developer.huawei.com/consumer/cn/deveco-studio/archive/>），
-装完在 Settings → OpenHarmony SDK Manager 里确认装了 **API 20** 的 SDK；
-`devecocli` 是 DevEco Studio 带的命令行工具，装了 IDE 再按它的文档启用即可。
-**QwenPaw 桌面版本文档不提供**——它是另一件事，本工程只当它是"你本机已经跑着的那个后端"。
-
-## 2. 构建
-
-```bash
-devecocli build            # 产出 entry/build/default/outputs/default/*.hap
-devecocli check arkts      # ArkTS 语法检查，比全量构建快，改完代码先跑它
-devecocli check lint       # 代码规约（规则档位见 code-linter.json5）
-```
-
-首次构建时 hvigor 会自动执行依赖安装并生成 `oh_modules/`、`.hvigor/`、`entry/build/`，
-这三者都在 `.gitignore` 里，不要提交。本工程**没有第三方运行时依赖**
-（`oh-package.json5` 只有 `@ohos/hypium`、`@ohos/hamock` 两个测试期 devDependencies）。
-
-## 3. 签名材料为什么不在仓库里
-
-`build-profile.json5` 里的 `signingConfigs.material` 全是空串占位：
-
-```json5
-material: {
-  certpath: '', keyAlias: '', keyPassword: '', profile: '',
-  signAlg: 'SHA256withECDSA', storeFile: '', storePassword: '',
-}
-```
-
-真实材料（keystore 绝对路径 + 口令）放在**同目录、被 git 忽略**的
-`external-signing-config.json`，由 `hvigorfile.ts` 的 `localSigning` 插件在构建前
-整体折叠进 build profile。这样做的原因有两条：
-
-1. 口令一旦提交就是泄露；
-2. DevEco 生成的口令是用**只存在于本机的密钥**加密的，提交出去对别人也毫无用处。
-
-`devecocli signature generate` 会把真实配置**写回** `build-profile.json5`。
-重新签名之后，请把 `signingConfigs` 挪回 `external-signing-config.json` 并还原占位，
-不要让带口令的 `build-profile.json5` 进入提交。
-
-**这个文件长什么样**（形状见仓库里的 `external-signing-config.example.json`；
-`hvigorfile.ts` 用 `JSON.parse` 读它，所以必须是**严格 JSON**，不许注释、不许尾逗号）：
-
-```json
-{ "signingConfigs": [ { "name": "default", "type": "HarmonyOS",
-    "material": { "certpath": "…", "keyAlias": "…", "keyPassword": "…",
-                  "profile": "…", "signAlg": "SHA256withECDSA",
-                  "storeFile": "…", "storePassword": "…" } } ] }
-```
-
-**别手写它**：正确的顺序是先跑一次 `devecocli signature generate`（它会把真值写进
-`build-profile.json5`），把那一段 `signingConfigs` **整块复制**成
-`external-signing-config.json`，再把 `build-profile.json5` 还原成空占位。
-手写路径与口令基本不可能对——口令是用**只存在于本机的密钥**加密过的。
-
-## 4. 取得签名材料
-
-```bash
-devecocli auth login                 # 登录华为开发者账号（浏览器 OAuth）
-devecocli signature generate         # 生成本地 p12/csr + 云端证书 + 测试 profile
-```
-
-产物落在 `~/.ohos/config/`。或者在 DevEco Studio 里
-File → Project Structure → Project → Signing Configs，勾选自动签名。
-
-**换人用之前，先把 `AppScope/app.json5` 里的 `bundleName` 改成你自己的**
-（形如 `com.<你的名字>.qwenpawmobile`：≥3 段、7–128 字符）。仓库里带的那个是**原作者的
-应用标识**，而自动签名的 profile 是按"账号 + bundleName + 设备"生成的——你用自己的华为
-账号去签一个不属于你的 bundleName，装机这一步就可能被拒。改完再跑 `signature generate`，
-顺手把同一个文件里的 `vendor`、以及应用显示名（`label` 指向
-`AppScope/resources/base/element/string.json` 的 `app_name`）一起核一遍。
-
-**没有签名材料时的行为**：`localSigning` 会直接丢掉 `signingConfigs`，
-构建照常成功，只产出 `entry-default-unsigned.hap`，并打印
-`[localSigning] ... is missing; building unsigned.` 与
-`No signingConfig found for product default`。
-未签名包可以拿来验证编译，**装不上设备**——这是预期行为，不是工程坏了。
-
-## 5. 装机与运行
-
-```bash
-devecocli device list                              # 看序列号；多台机器时必须显式 --device
-devecocli run --device <serial>                    # 构建 + 安装 + 启动 + 冒烟检查
-devecocli run --device <serial> --uninstall        # 签名证书换过、装不上时用
-devecocli build clean                              # 清构建产物
-```
-
-`devecocli run` 的冒烟检查会打印 `Smoke: PASS`，失败时区分
-`FAIL_CRASH`（附崩溃日志路径）与 `FAIL_BLANK`（附截图路径）。
-
-## 6. 改代码后快速重来
-
-| 改动类型 | 用什么 |
+| 项目 | 要求 |
 | --- | --- |
-| `.ets` 里的方法体、UI 属性值、文本常量 | `devecocli run --apply changes.txt`（增量，秒级） |
-| 资源文件（`resources/**`）、`module.json5`、native | 必须全量 `devecocli run` |
-| `@State` 等状态装饰器本身 | 热重载不生效，全量重装 |
+| DevEco Studio | 能提供 HarmonyOS API 20 SDK 与 DevEco CLI 的版本 |
+| HarmonyOS SDK | 当前工程的目标与兼容版本均为 `6.0.0(20)` |
+| DevEco CLI | 可执行 `devecocli`；随 DevEco Studio 提供，按 IDE 文档启用 |
+| 设备安装 | 华为开发者账号、签名材料、已连接并被 CLI 识别的设备 |
 
-`--apply` 的改动清单写在 `.hvigor/changes.txt`（每行一个源文件路径，`#` 开头为注释）。
-先用 `--skip-build` 会装旧包——改了资源又想看效果时别用它。
+安装与 SDK 配置以华为官方文档为准。也可以只在 DevEco Studio 中打开工程、构建和安装；
+下文的 CLI 命令不绑定某个未经核实的 IDE 小版本。
 
-## 7. 下一步
+## 2. 检查与构建
 
-装机后第一次连接桌面端见 [03-run-on-device.md](03-run-on-device.md)；
-桌面端只监听回环、手机连不上时看 [04-desktop-cooperation.md](04-desktop-cooperation.md)。
+在**项目根目录**打开 Windows PowerShell。`$PWD` 自动展开为项目根目录的绝对路径；
+每条命令整行执行。`build`、`run`、`signature generate` 都从当前目录定位工程。
+
+```powershell
+devecocli check arkts --project "$PWD"
+devecocli check lint "$PWD"
+devecocli build
+```
+
+产物位于 `entry/build/default/outputs/default/`。首次构建会生成 `oh_modules/`、
+`.hvigor/` 和 `entry/build/`，这些目录不提交。`oh-package.json5` 只声明测试期
+devDependencies，没有第三方运行时依赖。
+
+### 签名配置的三种状态
+
+| 本机状态 | 构建行为 |
+| --- | --- |
+| 没有 `external-signing-config.json` | 清空签名配置，产出 `entry-default-unsigned.hap` |
+| 文件存在且为有效严格 JSON | 用其中的 `signingConfigs` 覆盖构建配置，产出签名包 |
+| 文件存在但不是有效 JSON | `JSON.parse` 失败，构建停止 |
+
+未签名包用于验证编译，不能替代设备安装所需的签名包。
+
+## 3. 配置自己的签名
+
+### 3.1 先改应用标识
+
+签名前修改 `AppScope/app.json5`：
+
+- `bundleName` 必须换成自己有权使用的应用标识。
+- 核对 `vendor`。
+- 核对 `AppScope/resources/base/element/string.json` 中 `app_name` 对应的显示名。
+
+仓库中的标识只是示例。自动签名材料与账号、应用标识和设备绑定，不要照用他人的标识。
+
+### 3.2 生成并外置材料
+
+```powershell
+devecocli auth login
+devecocli signature generate --product default
+```
+
+也可以在 DevEco Studio 的 Project Structure → Signing Configs 中配置自动签名。
+
+`devecocli signature generate` 会把真实 `signingConfigs` **写回**
+`build-profile.json5`。随后必须：
+
+1. 把生成出来的整个 `signingConfigs` 复制到同目录的 `external-signing-config.json`。
+2. 把 `build-profile.json5` 恢复为仓库中的空占位配置。
+3. 确认签名文件已被 Git 忽略，且不会进入提交。
+
+`external-signing-config.json` 必须是严格 JSON：不能有注释或尾逗号。
+`external-signing-config.example.json` 只说明字段形状，不是可用配置；不要手写路径和口令，
+也不要把真实材料提交到公开仓库。
+
+## 4. 安装与运行
+
+```powershell
+devecocli device list
+devecocli run --device "<序列号>"
+```
+
+`devecocli run` 会构建、安装、启动并做冒烟检查。多台设备同时连接时必须显式指定
+`--device`。更换签名证书后若安装失败，再单独执行下面一条，移除旧应用后重装；
+该操作会卸载现有应用，不要把它当常规重装命令。
+
+```powershell
+devecocli run --device "<序列号>" --uninstall
+```
+
+冒烟输出 `Smoke: PASS` 只表示这轮启动检查通过，不等于真实桌面端联调通过。
+设备、模拟器和日志排查见 [03-run-on-device.md](03-run-on-device.md)。
+
+## 5. 改动后的重试
+
+| 改动 | 默认做法 |
+| --- | --- |
+| ArkTS 源码 | 先跑 ArkTS 检查，再执行 `devecocli run` |
+| 资源、`module.json5` 或构建配置 | 全量构建并重装 |
+| 需要快速迭代 | 可按 CLI 帮助使用受支持的 hot reload / quickfix；是否可用取决于改动类型与签名状态 |
+
+`--skip-build` 会部署已有产物；源码或资源改动后使用它，看到的是旧包。
+
+## 6. 边界与下一步
+
+- 签名材料、本机口令和真实证书路径不写入公开文档或提交。
+- 构建、安装和冒烟结果必须注明设备与环境；未执行验证时不要写成“已通过”。
+- mock/stub 通过不代表真实桌面端通过。
+- 装机后的网络与设备操作见 [03](03-run-on-device.md)，桌面端口与网关见
+  [04](04-desktop-cooperation.md)。

@@ -1,86 +1,122 @@
 # 03 · 装到设备上跑
 
-## 1. 设备从哪来
+> 结论：先完成 [02 · 构建与签名](02-build-and-sign.md)，确认 CLI 能识别目标设备，
+> 再执行 `devecocli run`。真机与模拟器的网络地址不同；模拟器访问宿主机用
+> `10.0.2.2`，不能用宿主机局域网地址或 `127.0.0.1`。
 
-```bash
-devecocli device list            # 真机 + 正在跑的模拟器，含序列号
-devecocli emulator list          # 只看模拟器实例（含未启动的）
-devecocli emulator start "名称"  # 启动；名字带空格要引号
+## 1. 准备设备
+
+| 设备 | 最少准备 | 连接桌面端 |
+| --- | --- | --- |
+| 真机 | 开发者模式、USB 调试、数据线、有效签名 | 与电脑同一受信任局域网，推荐 qp-gate |
+| 模拟器 | DevEco 模拟器实例、有效签名 | 手工填写宿主机地址 |
+
+在**项目根目录**打开 Windows PowerShell，逐行执行：
+
+```powershell
+devecocli device list
+devecocli emulator list
+devecocli emulator start "<实例名>"
 ```
 
-真机需要：开发者模式 + USB 调试（设置 → 关于本机 → 连点版本号 → 开发者选项），
-插上后 `hdc` 能认到就算通了。**多台设备同时连着时，所有设备类命令都必须显式
-`--device <name|序列号>`**，否则 CLI 直接报"多设备"错误——这是好事，别去猜它选了哪台。
+`device list` 包含已连接真机和正在运行的模拟器。多台设备同时连接时，所有设备类命令
+都必须显式写 `--device "<名称或序列号>"`。
 
-## 2. 一次装好
+## 2. 构建、安装与启动
 
-```bash
-devecocli run --device <序列号>                 # 构建 + 装机 + 启动 + 冒烟
-devecocli run --device <序列号> --uninstall     # 换过签名证书、装不上时
+```powershell
+devecocli run --device "<序列号>"
 ```
 
-冒烟结果只有三种：`Smoke: PASS`、`FAIL_CRASH`（附崩溃日志路径）、
-`FAIL_BLANK`（附截图路径）。后两者会把产物路径直接打在输出里，先去看那个文件再来改代码。
+该命令完成构建、安装、启动和冒烟检查。更换签名证书后安装失败时，再单独执行下面一条；
+它会卸载现有应用，不是常规重装命令。
 
-**装机成功 ≠ 启动成功**。真机锁屏时启动会失败：
-
+```powershell
+devecocli run --device "<序列号>" --uninstall
 ```
+
+冒烟结果：
+
+| 输出 | 含义 |
+| --- | --- |
+| `Smoke: PASS` | 这轮启动检查通过；不代表桌面端联调通过 |
+| `FAIL_CRASH` | 启动崩溃；按输出中的日志路径排查 |
+| `FAIL_BLANK` | 未得到有效首屏；按输出中的截图路径排查 |
+
+### 锁屏
+
+真机锁屏时可能已经安装成功，但启动失败并报告：
+
+```text
 Error Code:10106102  device screen is locked
 ```
 
-此时包已经装上了，只需解锁再拉起。解锁的脚本化做法（真机实测可用）：
+先手动解锁，再重新运行安装命令。需要唤醒屏幕时可执行：
 
-```bash
-hdc -t <序列号> shell power-shell wakeup
-hdc -t <序列号> shell uitest uiInput swipe 300 1600 300 400 800   # 上滑过锁屏
-hdc -t <序列号> shell uitest uiInput keyEvent Home
+```powershell
+hdc -t "<序列号>" shell power-shell wakeup
 ```
 
-没有锁屏密码时上滑即过；有密码就得手点，脚本代劳不了。
+锁屏密码必须由使用者输入；不要依赖固定坐标的滑动脚本，不同设备和系统的锁屏方式不同。
 
-## 3. 模拟器：注意网络口径
+## 3. 登录页地址
 
-模拟器访问宿主机用保留地址 `10.0.2.2`，**不是** `127.0.0.1`，也不是宿主机的局域网 IP。
-所以：
+| 路径 | 登录页填写 | 说明 |
+| --- | --- | --- |
+| 真机 → 同一局域网的 qp-gate | `http://<电脑局域网地址>:61700` | 推荐；也可直接扫描 |
+| 模拟器 → 宿主机 qp-gate | `http://10.0.2.2:61700` | `10.0.2.2` 是模拟器中的宿主机地址 |
+| 模拟器 → 显式绑定局域网地址的 CLI | `http://10.0.2.2:<端口>` | 仅在隔离、受信任网络中使用 |
 
-| 目标 | 登录页填 |
-| --- | --- |
-| 模拟器 → 宿主机上的 qp-gate | `http://10.0.2.2:61700` |
-| 模拟器 → 宿主机上绑了 0.0.0.0 的桌面端 | `http://10.0.2.2:<端口>` |
-| 真机 → 局域网任意机器 | `http://<该机器局域网 IP>:<端口>` |
+安装版桌面端只监听电脑的 `127.0.0.1`，不能从手机或模拟器直连；应使用 qp-gate。
+在模拟器里，`127.0.0.1` 指模拟器自身，不是宿主机。
 
-局域网扫描在模拟器上扫的是 `10.0.2.x`，扫不到宿主机的真实服务，
-所以**在模拟器上请手工填地址**，别把"扫描没结果"当成 bug。
+App 默认扫描端口是 `61700`。模拟器的局域网扫描针对 `10.0.2.x`，不能发现宿主机真实
+局域网服务，因此模拟器上请手工填地址。扫描不到服务不等于服务一定未启动。
 
-## 4. 形态切换与 UI 检查
+连接成功后，用桌面端实际会话核对消息与附件。mock/stub 只能验证客户端流程，不能作为
+真实桌面端联调通过的证据。
 
-```bash
-devecocli emulator fold <open|half-open|close> --target <名称或序列号>
-devecocli emulator rotate left --target <名称>          # 手机模拟器上是空操作，已知
-devecocli ui screenshot --device <序列号> --path ./shots/home.png
-devecocli ui layout --device <序列号> --mode simplified  # 可点节点的无障碍树
-devecocli ui click --device <序列号> --id <节点id>
-devecocli ui dircfling up --device <序列号>              # 列表滚动
+## 4. 界面检查
+
+```powershell
+devecocli ui screenshot --device "<序列号>" --path "$PWD\home.png"
+devecocli ui layout --device "<序列号>" --mode simplified
+devecocli ui click --device "<序列号>" --id "<节点 ID>"
+devecocli ui dircfling up --device "<序列号>"
 ```
 
-`ui layout` 只给**屏幕内**的节点，被滚出屏幕的元素不在树里；要验证底部按钮先滚到位。
-`ui text` 会走焦点输入框，不指定坐标/`--id` 时打到当前焦点。
+`ui layout` 只返回屏幕内节点；目标元素不在树里时，先滚动到可见位置。`ui click` 不使用
+`--id` 时必须提供坐标，并会点击当前焦点或指定坐标，不能把它当作无副作用的检查命令。
 
-真机横屏不必用模拟器 rotate：把设备物理转 90°，或者
-`hdc shell sensor` 之类的模拟手段都不可靠，直接拿
-`devecocli ui screenshot` 核分桶即可（分桶规则见 [06](06-responsive-devices.md)）。
+折叠形态可在支持的模拟器上切换：
 
-## 5. 看日志
-
-```bash
-devecocli log --device <序列号> --bundle-name <bundle> --tail 200
-devecocli log --device <序列号> --crash
-devecocli log --device <序列号> --level W --from 5m
+```powershell
+devecocli emulator fold open --target "<实例名或序列号>"
+devecocli emulator fold half-open --target "<实例名或序列号>"
+devecocli emulator fold close --target "<实例名或序列号>"
 ```
 
-`<bundle>` 是 `AppScope/app.json5` 里那个 `bundleName`。仓库自带的是 `com.liaocaosix.qwenpawmobile`，
-而 [02](02-build-and-sign.md) 让你签名前先改成自己的应用标识 —— **改过之后，命令里写旧值一行日志都抓不到**，
-把 `<bundle>` 换成你改成的那个值。后面几篇里的 `<bundle>` 同义。
+真机横屏直接物理旋转设备，再截图核对宽度分桶；手机模拟器的 `rotate` 可能是空操作。
+布局规则见 [06-responsive-devices.md](06-responsive-devices.md)。
 
-**真机（user 版系统）会裁掉 INFO 级日志**，工程里的 `core/Log.ets` 因此把常规信息
-发到更高等级；排查时先 `--level W`，别因为"一条 INFO 都没有"以为进程没起来。
+## 5. 日志
+
+把 `<bundleName>` 替换为 `AppScope/app.json5` 中当前的值；改过应用标识后，不要继续使用
+仓库示例值。
+
+```powershell
+devecocli log --device "<序列号>" --bundle-name "<bundleName>" --tail 200
+devecocli log --device "<序列号>" --bundle-name "<bundleName>" --crash
+devecocli log --device "<序列号>" --bundle-name "<bundleName>" --level W --from 5m
+```
+
+部分真机 user 版系统会过滤 INFO 级日志。排查时先看 warning、error 和 crash；没有 INFO
+输出不能直接判断进程未启动。
+
+## 6. 边界与下一步
+
+- 当前工程只声明 `phone`、`tablet`；不要据此推断其他设备或平台能力。
+- 模拟器通过不等于真机通过；客户端冒烟通过不等于真实桌面端通过。
+- 截图和日志结论要注明设备、系统与后端类型；未验证的机型与场景保持“未验证”。
+- 网络与网关：[04-desktop-cooperation.md](04-desktop-cooperation.md)
+- 故障排查：[09-troubleshooting.md](09-troubleshooting.md)
