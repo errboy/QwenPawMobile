@@ -63,6 +63,8 @@ export class MediaCache {
   private root: string = '';
   /** Two bubbles for one clip must produce one download, not two. */
   private readonly inflight: Map<string, Promise<string>> = new Map();
+  /** Cleanup can run while a write is pending. Keep unfinished files out of its list. */
+  private readonly writing: Set<string> = new Set();
 
   constructor(client: ApiClient) {
     this.client = client;
@@ -173,7 +175,9 @@ export class MediaCache {
   files(): CleanupFile[] {
     const out: CleanupFile[] = [];
     for (const name of MediaCache.listing(this.dir)) {
-      MediaCache.read(out, this.dir, name, MediaCache.suffixBucket(name));
+      if (!this.writing.has(`${this.dir}/${name}`)) {
+        MediaCache.read(out, this.dir, name, MediaCache.suffixBucket(name));
+      }
     }
     for (const name of MediaCache.listing(this.root)) {
       if (MediaCache.isRecord(name)) {
@@ -218,6 +222,9 @@ export class MediaCache {
       }
       const cached = `${this.dir}/${name}`;
       const recorded = `${this.root}/${name}`;
+      if (this.writing.has(cached)) {
+        continue;
+      }
       if (MediaCache.present(cached)) {
         if (MediaCache.unlink(cached, name)) {
           gone += 1;
@@ -282,15 +289,19 @@ export class MediaCache {
     const part = `${path}.part`;
     try {
       const bytes = await this.client.fetchBytes(ref);
-      MediaCache.makeDir(this.dir);
-      const file = fs.openSync(part,
+      await MediaCache.makeDir(this.dir);
+      this.writing.add(part);
+      const file: fs.File = await fs.open(part,
         fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE | fs.OpenMode.TRUNC);
       try {
-        fs.writeSync(file.fd, bytes);
+        const written: number = await fs.write(file.fd, bytes);
+        if (written !== bytes.byteLength) {
+          throw new Error('Incomplete media cache write');
+        }
       } finally {
-        fs.closeSync(file);
+        await fs.close(file);
       }
-      fs.renameSync(part, path);
+      await fs.rename(part, path);
       return path;
     } catch (e) {
       // The half-file is not a cache entry, so it goes with the failure it came from.
@@ -300,6 +311,8 @@ export class MediaCache {
       }
       Log.warn(`[Media] 缓存写入失败 ${this.nameOf(ref)}: ${Failure.from(e as Object).message}`);
       return '';
+    } finally {
+      this.writing.delete(part);
     }
   }
 
@@ -331,9 +344,9 @@ export class MediaCache {
     }
   }
 
-  private static makeDir(dir: string): void {
+  private static async makeDir(dir: string): Promise<void> {
     try {
-      fs.mkdirSync(dir);
+      await fs.mkdir(dir);
     } catch (e) {
       // Cache dir is created by the system, so the only real case here is 'exists'.
     }

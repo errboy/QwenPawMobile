@@ -243,7 +243,7 @@ export class UploadApi {
       reused.file_name = a.name;
       return reused;
     }
-    const body = this.compose(a);
+    const body: MultipartBody = await this.compose(a);
     const raw = await this.client.uploadMultipart(ApiPath.CONSOLE_UPLOAD, body.boundary, body.bytes);
     const parsed = JSON.parse(raw) as UploadResult;
     if (Parts.str(parsed.url).length === 0) {
@@ -264,7 +264,7 @@ export class UploadApi {
     return out;
   }
 
-  private compose(a: Attachment): MultipartBody {
+  private async compose(a: Attachment): Promise<MultipartBody> {
     const boundary = this.boundaryName();
     const enc = new util.TextEncoder();
     const head = enc.encodeInto(`--${boundary}\r\nContent-Disposition: form-data; `
@@ -286,9 +286,9 @@ export class UploadApi {
       out.set(UploadApi.asBytes(tail), head.byteLength + payload.byteLength);
       return UploadApi.wrap(boundary, bytes);
     }
-    const file = fs.openSync(a.uri, fs.OpenMode.READ_ONLY);
+    const file: fs.File = await fs.open(a.uri, fs.OpenMode.READ_ONLY);
     try {
-      const size = UploadApi.statSize(file.fd, a.name);
+      const size: number = await UploadApi.statSize(file.fd, a.name);
       if (size > MAX_UPLOAD_BYTES) {
         throw Failure.local(Copy.fillN2(Copy.notice_file_too_large, a.name, MAX_UPLOAD_MB));
       }
@@ -298,11 +298,11 @@ export class UploadApi {
       const bytes = new ArrayBuffer(head.byteLength + size + tail.byteLength);
       const out = new Uint8Array(bytes);
       out.set(new Uint8Array(head.buffer, head.byteOffset, head.byteLength), 0);
-      UploadApi.copyInto(file.fd, size, out, head.byteLength, a.name);
+      await UploadApi.copyInto(file.fd, size, out, head.byteLength, a.name);
       out.set(new Uint8Array(tail.buffer, tail.byteOffset, tail.byteLength), head.byteLength + size);
       return UploadApi.wrap(boundary, bytes);
     } finally {
-      fs.closeSync(file);
+      await fs.close(file);
     }
   }
 
@@ -318,18 +318,18 @@ export class UploadApi {
   }
 
   /**
-   * readSync always writes from the start of the buffer it is given, so the file
+   * fs.read always writes from the start of the buffer it is given, so the file
    * cannot be pulled into the middle of the body directly. Stream it through one
    * reused chunk instead of v1's whole-file buffer: peak memory is the body plus
    * 1MB, not twice the file.
    */
-  private static copyInto(fd: number, size: number, out: Uint8Array, dest: number,
-    name: string): void {
+  private static async copyInto(fd: number, size: number, out: Uint8Array, dest: number,
+    name: string): Promise<void> {
     const chunk = new ArrayBuffer(CHUNK_BYTES);
     let pos = 0;
     while (pos < size) {
       const options: ReadOptions = { offset: pos, length: Math.min(CHUNK_BYTES, size - pos) };
-      const got = fs.readSync(fd, chunk, options);
+      const got: number = await fs.read(fd, chunk, options);
       if (got <= 0) {
         break;
       }
@@ -341,8 +341,8 @@ export class UploadApi {
     }
   }
 
-  private static statSize(fd: number, name: string): number {
-    const stat = fs.statSync(fd);
+  private static async statSize(fd: number, name: string): Promise<number> {
+    const stat = await fs.stat(fd);
     if (stat.size <= 0) {
       throw Failure.local(Copy.fill(Copy.notice_file_unreadable, name));
     }
